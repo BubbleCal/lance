@@ -507,12 +507,13 @@ impl OperationThrottle {
         record_current(|| CopyOperationEvent::PermitWaiting);
         let mut waiting = None;
         let mut yielded = false;
+        let mut waited_rate = None;
         loop {
             let mut bucket = self.bucket.lock().await;
             let now = tokio::time::Instant::now();
             let elapsed = now.duration_since(bucket.last_refill).as_secs_f64();
-            let available =
-                (bucket.tokens + elapsed * bucket.rate).min(self.burst_capacity.max(1.0));
+            let accrued = bucket.tokens + elapsed * bucket.rate;
+            let available = accrued.min(self.burst_capacity.max(1.0));
             if available >= 1.0 {
                 let other_waits =
                     self.waiting_deletes.load(Ordering::Relaxed) > stream.load(Ordering::Relaxed);
@@ -530,13 +531,24 @@ impl OperationThrottle {
                 if !std::ptr::eq(bucket.last_delete_stream.as_ptr(), Arc::as_ptr(stream)) {
                     bucket.last_delete_stream = Arc::downgrade(stream);
                 }
-                bucket.tokens = available - 1.0;
+                // A zero-burst waiter can wake slightly past its due time. Keep
+                // that fraction of a token at a stable rate. A long pause
+                // cannot bank another complete permit or create future debt.
+                bucket.tokens = if self.burst_capacity == 0.0
+                    && waited_rate == Some(bucket.rate)
+                    && accrued < 2.0
+                {
+                    accrued - 1.0
+                } else {
+                    available - 1.0
+                };
                 bucket.last_refill = now;
                 drop(bucket);
                 record_current(|| CopyOperationEvent::PermitAcquired);
                 return;
             }
             let wait = std::time::Duration::from_secs_f64((1.0 - available) / bucket.rate);
+            waited_rate = Some(bucket.rate);
             waiting.get_or_insert_with(|| DeleteWait::new(&self.waiting_deletes, stream));
             yielded = false;
             drop(bucket);
@@ -2509,6 +2521,32 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn zero_burst_delete_keeps_subtoken_lateness_without_banking_idle_time() {
+        use futures::FutureExt;
+        use std::time::Duration;
+        let throttle =
+            OperationThrottle::new(AimdConfig::default().with_initial_rate(10.), 0., 0, 0, 0)
+                .unwrap();
+        let stream = Arc::new(AtomicUsize::new(0));
+        let mut first = Box::pin(throttle.acquire_generic_delete_token(&stream));
+        assert!(first.as_mut().now_or_never().is_none());
+        tokio::time::advance(Duration::from_millis(110)).await;
+        assert!(first.as_mut().now_or_never().is_some());
+        let mut next = Box::pin(throttle.acquire_generic_delete_token(&stream));
+        assert!(next.as_mut().now_or_never().is_none());
+        tokio::time::advance(Duration::from_millis(91)).await;
+        assert!(next.as_mut().now_or_never().is_some());
+        tokio::time::advance(Duration::from_secs(5)).await;
+        throttle.acquire_generic_delete_token(&stream).await;
+        assert!(
+            throttle
+                .acquire_generic_delete_token(&stream)
+                .now_or_never()
+                .is_none()
+        );
     }
 
     #[tokio::test(start_paused = true)]
