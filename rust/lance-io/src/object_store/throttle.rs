@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::fmt::{Debug, Display, Formatter};
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(any(test, feature = "aws", feature = "azure", feature = "gcp"))]
 use std::sync::{LazyLock, Weak};
 
@@ -339,93 +339,99 @@ impl Drop for DeleteWait<'_> {
     }
 }
 
-/// Local foreground pressure as observed by handles sharing a generic controller.
-struct ForegroundDemand {
-    epoch: tokio::time::Instant,
-    active: AtomicUsize,
-    through_us: AtomicU64,
-}
-
-impl Default for ForegroundDemand {
-    fn default() -> Self {
-        Self {
-            epoch: tokio::time::Instant::now(),
-            active: 0.into(),
-            through_us: 0.into(),
-        }
-    }
-}
-
-impl ForegroundDemand {
-    fn now_us(&self) -> u64 {
-        self.epoch.elapsed().as_micros() as u64
-    }
-
-    fn enter(&self) -> ForegroundRequest<'_> {
-        self.active.fetch_add(1, Ordering::AcqRel);
-        ForegroundRequest {
-            demand: self,
-            start_us: self.now_us(),
-        }
-    }
-
-    fn competing(&self) -> bool {
-        if self.active.load(Ordering::Acquire) != 0 {
-            return true;
-        }
-        let until = self.through_us.load(Ordering::Acquire);
-        until != 0 && self.now_us() < until
-    }
-}
-
-struct ForegroundRequest<'a> {
-    demand: &'a ForegroundDemand,
-    start_us: u64,
-}
-
-impl Drop for ForegroundRequest<'_> {
-    fn drop(&mut self) {
-        let now = self.demand.now_us();
-        // Hold the narrower window between adjacent foreground calls. Bound
-        // the history so a slow or cancelled call cannot prolong it indefinitely.
-        let hold = now
-            .saturating_sub(self.start_us)
-            .saturating_mul(2)
-            .min(1_000_000);
-        self.demand
-            .through_us
-            .fetch_max(now.saturating_add(hold), Ordering::Release);
-        self.demand.active.fetch_sub(1, Ordering::Release);
-    }
-}
-
-#[derive(Default)]
+/// Per-consumer window. Only successful target DELETE attempts contribute
+/// latency samples. Admission, backoff and ordered result delivery are outside
+/// the measured interval.
 struct DeleteDepth {
+    limit: usize,
     active: AtomicUsize,
+    state: std::sync::Mutex<DeleteWindow>,
     changed: tokio::sync::Notify,
 }
 
+struct DeleteWindow {
+    width: usize,
+    generation: u64,
+    samples: usize,
+    slow_samples: usize,
+    saturated: bool,
+    hold_rounds: usize,
+    minimum: std::time::Duration,
+}
+
 impl DeleteDepth {
-    async fn enter(self: &Arc<Self>, foreground: &ForegroundDemand) -> DeleteSlot {
-        // This ordered stream has one input poller. Each independent stream
-        // retains its own progress allowance when a different stream is paused.
-        while self.active.load(Ordering::Acquire) >= 10 && foreground.competing() {
-            tokio::select! {
-                _ = self.changed.notified() => {},
-                _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {},
-            }
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            active: 0.into(),
+            changed: Default::default(),
+            state: std::sync::Mutex::new(DeleteWindow {
+                width: limit.min(10),
+                generation: 0,
+                samples: 0,
+                slow_samples: 0,
+                saturated: false,
+                hold_rounds: 0,
+                minimum: std::time::Duration::MAX,
+            }),
         }
-        self.active.fetch_add(1, Ordering::Relaxed);
-        DeleteSlot(self.clone())
+    }
+
+    async fn enter(self: &Arc<Self>) -> DeleteSlot {
+        loop {
+            {
+                let mut s = self.state.lock().unwrap();
+                if self.active.load(Ordering::Acquire) < s.width {
+                    self.active.fetch_add(1, Ordering::Relaxed);
+                    return DeleteSlot {
+                        depth: self.clone(),
+                        generation: s.generation,
+                    };
+                }
+                s.saturated = true;
+            }
+            // Each stream has one admission poller; notify_one retains a
+            // permit if a completion races the creation of this future.
+            self.changed.notified().await;
+        }
+    }
+
+    fn observe(&self, generation: u64, elapsed: std::time::Duration) {
+        let mut s = self.state.lock().unwrap();
+        if generation != s.generation {
+            return;
+        }
+        s.minimum = s.minimum.min(elapsed);
+        s.samples += 1;
+        s.slow_samples += usize::from(elapsed > s.minimum.saturating_add(s.minimum / 2));
+        if s.samples < s.width {
+            return;
+        }
+        // A single slow object cannot lower the window of a full ten-key wave.
+        if s.saturated && s.slow_samples >= s.samples.div_ceil(4) {
+            s.width = (s.width * 2 / 3).max(1);
+            s.hold_rounds = 4;
+        } else if s.hold_rounds > 0 {
+            s.hold_rounds -= 1;
+        } else if s.saturated {
+            s.width = (s.width + s.width.div_ceil(2)).min(self.limit);
+        }
+        s.generation = s.generation.wrapping_add(1);
+        s.saturated = false;
+        s.samples = 0;
+        s.slow_samples = 0;
     }
 }
 
-struct DeleteSlot(Arc<DeleteDepth>);
+struct DeleteSlot {
+    depth: Arc<DeleteDepth>,
+    generation: u64,
+}
 
 impl Drop for DeleteSlot {
     fn drop(&mut self) {
-        self.0.active.fetch_sub(1, Ordering::Release);
-        self.0.changed.notify_one();
+        self.depth.active.fetch_sub(1, Ordering::Release);
+        self.depth.changed.notify_one();
     }
 }
 
@@ -433,7 +439,6 @@ impl Drop for DeleteSlot {
 struct OperationThrottle {
     controller: AimdController,
     waiting_deletes: AtomicUsize,
-    foreground: ForegroundDemand,
     bucket: Mutex<TokenBucketState>,
     burst_capacity: f64,
     max_retries: usize,
@@ -454,7 +459,6 @@ impl OperationThrottle {
         Ok(Self {
             controller,
             waiting_deletes: AtomicUsize::new(0),
-            foreground: ForegroundDemand::default(),
             bucket: Mutex::new(TokenBucketState {
                 tokens: burst_capacity,
                 last_refill: tokio::time::Instant::now(),
@@ -1491,7 +1495,6 @@ impl ObjectStore for AimdThrottledStore {
         bytes: PutPayload,
         opts: PutOptions,
     ) -> OSResult<PutResult> {
-        let _demand = (!self.native_http_throttling).then(|| self.delete.foreground.enter());
         self.write
             .throttled(|| self.target.put_opts(location, bytes.clone(), opts.clone()))
             .await
@@ -1514,14 +1517,12 @@ impl ObjectStore for AimdThrottledStore {
     }
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> OSResult<GetResult> {
-        let _demand = (!self.native_http_throttling).then(|| self.delete.foreground.enter());
         self.read
             .throttled(|| self.target.get_opts(location, options.clone()))
             .await
     }
 
     async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> OSResult<Vec<Bytes>> {
-        let _demand = (!self.native_http_throttling).then(|| self.delete.foreground.enter());
         self.read
             .throttled(|| self.target.get_ranges(location, ranges))
             .await
@@ -1572,7 +1573,8 @@ impl ObjectStore for AimdThrottledStore {
         let delete = Arc::clone(&self.delete);
         let stream = Arc::new(AtomicUsize::new(0));
         let initial_stream = stream.clone();
-        let depth = Arc::new(DeleteDepth::default());
+        let window = generic_delete_window(std::env::var_os("LANCE_IO_THREADS").as_deref());
+        let depth = Arc::new(DeleteDepth::new(window));
         locations
             .then(move |location| {
                 let admission = Arc::clone(&admission);
@@ -1580,7 +1582,7 @@ impl ObjectStore for AimdThrottledStore {
                 let depth = depth.clone();
                 async move {
                     let location = location?;
-                    let slot = depth.enter(&admission.foreground).await;
+                    let slot = depth.enter().await;
                     admission.acquire_generic_delete_token(&stream).await;
                     Ok::<_, object_store::Error>((location, slot))
                 }
@@ -1590,19 +1592,24 @@ impl ObjectStore for AimdThrottledStore {
                 let delete = Arc::clone(&delete);
                 let stream = stream.clone();
                 async move {
-                    let (location, _slot) = location?;
+                    let (location, slot) = location?;
                     delete
                         .run_after_token(
-                            || target.delete(&location),
+                            || async {
+                                let started = tokio::time::Instant::now();
+                                let result = target.delete(&location).await;
+                                if result.is_ok() {
+                                    slot.depth.observe(slot.generation, started.elapsed());
+                                }
+                                result
+                            },
                             || delete.acquire_generic_delete_token(&stream),
                         )
                         .await?;
                     Ok(location)
                 }
             })
-            .buffered(generic_delete_window(
-                std::env::var_os("LANCE_IO_THREADS").as_deref(),
-            ))
+            .buffered(window)
             .boxed()
     }
 
@@ -2550,28 +2557,44 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn generic_foreground_pressure_respects_local_depth_and_expires() {
+    async fn generic_delete_observes_only_current_successful_wave() {
         use futures::FutureExt;
         use std::time::Duration;
-        let meter = ForegroundDemand::default();
-        let stream = Arc::new(DeleteDepth::default());
-        let peer = Arc::new(DeleteDepth::default());
+        let depth = Arc::new(DeleteDepth::new(20));
         let mut slots = Vec::new();
-        for _ in 0..12 {
-            slots.push(stream.enter(&meter).await);
+        for _ in 0..10 {
+            slots.push(depth.enter().await);
         }
-        let read = meter.enter();
-        assert!(stream.enter(&meter).now_or_never().is_none());
-        let _peer_slot = peer.enter(&meter).await;
-        while slots.len() >= 10 {
-            slots.pop();
+        assert!(depth.enter().now_or_never().is_none());
+        for slot in slots.drain(..) {
+            slot.depth
+                .observe(slot.generation, Duration::from_millis(10));
         }
-        slots.push(stream.enter(&meter).await);
-        tokio::time::advance(Duration::from_millis(50)).await;
-        drop(read);
-        assert!(stream.enter(&meter).now_or_never().is_none());
-        tokio::time::advance(Duration::from_millis(101)).await;
-        let _expanded = stream.enter(&meter).await;
+        assert_eq!(depth.state.lock().unwrap().width, 15);
+        for _ in 0..15 {
+            slots.push(depth.enter().await);
+        }
+        assert!(depth.enter().now_or_never().is_none());
+        depth.observe(0, Duration::from_millis(200));
+        assert_eq!(depth.state.lock().unwrap().samples, 0);
+        for slot in slots.drain(..) {
+            slot.depth
+                .observe(slot.generation, Duration::from_millis(20));
+        }
+        assert_eq!(depth.state.lock().unwrap().width, 10);
+        for _ in 0..10 {
+            slots.push(depth.enter().await);
+        }
+        assert!(depth.enter().now_or_never().is_none());
+        // A paused consumer on one stream cannot take admission from its peer.
+        assert!(
+            Arc::new(DeleteDepth::new(1))
+                .enter()
+                .now_or_never()
+                .is_some()
+        );
+        drop(slots.pop());
+        assert!(depth.enter().now_or_never().is_some());
     }
 
     #[tokio::test(start_paused = true)]
