@@ -290,6 +290,8 @@ impl<F: Fn(&str) -> Option<String>> AimdOptions<'_, F> {
 }
 
 struct TokenBucketState {
+    #[cfg(test)]
+    accounting_reservations: usize,
     tokens: f64,
     last_refill: tokio::time::Instant,
     rate: f64,
@@ -297,6 +299,8 @@ struct TokenBucketState {
 
 /// Per-category throttle state: an AIMD controller paired with a token bucket.
 struct OperationThrottle {
+    #[cfg(test)]
+    accounting_outcomes: std::sync::Mutex<Vec<RequestOutcome>>,
     controller: AimdController,
     bucket: Mutex<TokenBucketState>,
     burst_capacity: f64,
@@ -317,7 +321,11 @@ impl OperationThrottle {
         let controller = AimdController::new(aimd_config)?;
         Ok(Self {
             controller,
+            #[cfg(test)]
+            accounting_outcomes: Default::default(),
             bucket: Mutex::new(TokenBucketState {
+                #[cfg(test)]
+                accounting_reservations: 0,
                 tokens: burst_capacity,
                 last_refill: tokio::time::Instant::now(),
                 rate: initial_rate,
@@ -345,6 +353,10 @@ impl OperationThrottle {
 
             // Reserve a token (may go negative to queue behind other waiters)
             bucket.tokens -= 1.0;
+            #[cfg(test)]
+            {
+                bucket.accounting_reservations += 1;
+            }
 
             if bucket.tokens >= 0.0 {
                 drop(bucket);
@@ -399,6 +411,8 @@ impl OperationThrottle {
         error: Option<&dyn std::fmt::Display>,
     ) -> f64 {
         let prev_rate = self.controller.current_rate();
+        #[cfg(test)]
+        self.accounting_outcomes.lock().unwrap().push(outcome);
         let new_rate = self.controller.record_outcome(outcome);
         if new_rate < prev_rate {
             if let Some(error) = error {
@@ -3999,3 +4013,6 @@ mod tests {
         assert_eq!(bytes.as_ref(), b"payload");
     }
 }
+
+#[cfg(all(test, feature = "aws"))]
+mod read_accounting;

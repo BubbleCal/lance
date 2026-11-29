@@ -1,0 +1,27 @@
+name: Native READ accounting
+on:
+  push:
+    branches:
+      - exp/b4-native-read-accounting
+permissions:
+  contents: read
+jobs:
+  read-accounting:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5
+        with:
+          tool: protoc
+      - name: Check native client accounting
+        run: |
+          cargo test --locked --profile ci -p lance-io --no-default-features --features aws --lib read_accounting::native_read_accounting -- --nocapture --test-threads=1
+      - name: Check read overrides
+        run: |
+          cargo test --locked --profile ci -p lance-io --no-default-features --features aws --lib test_read_rate_option_precedence
+      - name: Check native and custom endpoints
+        run: |
+          cargo test --locked --profile ci -p lance-io --no-default-features --features aws --lib test_s3_read_rate_defaults
