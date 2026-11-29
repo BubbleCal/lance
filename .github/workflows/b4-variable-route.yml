@@ -1,0 +1,27 @@
+name: Filtered variable projection regression
+on:
+  push:
+    branches: [exp/b4-variable-route-ci]
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: 02a67974aa262e47d1c158f36c30f6ac55c18746
+          persist-credentials: false
+      - uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5
+        with:
+          tool: protoc
+      - name: Verify worktree and streamed filtered output
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^{tree})" = 7860633c608893ded462cdbaab4557a3109d6477
+          cargo test --profile ci --locked -p lance --lib filtered_variable_projection_preserves_automatic_row_batches -- --nocapture | tee regression.log
+          grep -Eq 'test result: ok\. 2 passed;' regression.log
