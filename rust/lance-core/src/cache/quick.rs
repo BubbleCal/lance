@@ -5,6 +5,7 @@
 //! A hit takes a shard read lock, clones the cached value, and marks it as
 //! accessed. There is no read-operation channel or inline eviction work.
 
+mod publication;
 mod shared;
 
 use std::collections::BTreeMap;
@@ -117,9 +118,11 @@ pub struct QuickCacheBackend {
     priority_snapshot_pause: Option<(std::sync::Barrier, std::sync::Barrier)>,
     #[cfg(test)]
     pause_next_miss: Option<(AtomicBool, std::sync::Barrier, std::sync::Barrier)>,
-    // This directory retains only in-flight placeholders. Publish to it after
-    // both resident stores have finished so independent keys can proceed.
-    flights: quick_cache::sync::Cache<InternalCacheKey, CacheEntry>,
+    #[cfg(test)]
+    handoff_pause: Option<(InternalCacheKey, std::sync::Barrier, std::sync::Barrier)>,
+    #[cfg(test)]
+    announce_guard: Option<(AtomicBool, std::sync::Barrier)>,
+    // A Quick placeholder and its priority handoff serialize on the same key.
     publications: [Mutex<()>; 64],
     cache: shared::Stores,
     capacity: AtomicUsize,
@@ -257,7 +260,10 @@ impl QuickCacheBackend {
             priority_snapshot_pause: None,
             #[cfg(test)]
             pause_next_miss: None,
-            flights: quick_cache::sync::Cache::with_weighter(4096, 0, quick_cache::UnitWeighter),
+            #[cfg(test)]
+            handoff_pause: None,
+            #[cfg(test)]
+            announce_guard: None,
             publications: std::array::from_fn(|_| Mutex::new(())),
             cache,
             capacity: AtomicUsize::new(capacity),
@@ -462,6 +468,7 @@ impl QuickCacheBackend {
     ) {
         let guarded = guard.is_some();
         let submission_id = item.submission_id;
+        let wakes = publication::WakeBatch::begin();
         let lock = self.publication(key);
         let mut displaced = Vec::new();
         let mut removals = None;
@@ -472,6 +479,14 @@ impl QuickCacheBackend {
             match self.cache.admit(key, item.clone(), guard) {
                 Ok(summary) => {
                     removals = Some(summary);
+                    #[cfg(test)]
+                    if guarded
+                        && let Some((target, ready, resume)) = &self.handoff_pause
+                        && key == target
+                    {
+                        ready.wait();
+                        resume.wait();
+                    }
                     if priority > 0 || self.priority_active.load(Ordering::Acquire) {
                         displaced =
                             self.admit_priority(*key, item.clone(), priority, generation, guarded);
@@ -482,10 +497,8 @@ impl QuickCacheBackend {
                 Err(_) => self.metrics.lost_placeholder(),
             }
         }
-        if !guarded {
-            self.flights.remove(key);
-        }
         drop(lock);
+        drop(wakes);
         if charge_removals && let Some(removals) = removals {
             removals.finish(&self.metrics, Some((*key, submission_id)));
         }
@@ -499,8 +512,15 @@ impl QuickCacheBackend {
         codec: Option<CacheCodec>,
         type_name: Option<&'static str>,
     ) -> Result<(CacheEntry, bool)> {
-        if let Some(entry) = self.get_entry(key, codec) {
-            return Ok((entry, true));
+        let priority = codec.map(|c| c.memory_priority()).unwrap_or(0);
+        if (priority > 0 || self.priority_active.load(Ordering::Acquire))
+            && let Some(entry) = self
+                .priority
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(key)
+        {
+            return Ok((entry.entry, true));
         }
         #[cfg(test)]
         if let Some((armed, missed, resume)) = &self.pause_next_miss
@@ -509,23 +529,26 @@ impl QuickCacheBackend {
             missed.wait();
             resume.wait();
         }
-        let flight = match self.flights.get_value_or_guard_async(key).await {
-            Ok(entry) => return Ok((entry, true)),
+        let generation = self.generation.load(Ordering::Acquire);
+        let guard = match publication::join(self.cache.store(key), key).await {
+            Ok(item) => return Ok((item.entry, true)),
             Err(guard) => guard,
         };
-        // A prior cohort can finish after the initial miss and before joining.
-        if let Some(entry) = self.get_entry(key, codec) {
-            let _ = flight.insert(entry.clone());
+        // The previous owner can have released Quick's placeholder while still
+        // publishing to the priority tier, including during the first activation.
+        #[cfg(test)]
+        if let Some((armed, joined)) = &self.announce_guard
+            && armed.swap(false, Ordering::AcqRel)
+        {
+            joined.wait();
+        }
+        let resident = {
+            let _publication = self.publication(key);
+            self.get_entry(key, codec)
+        };
+        if let Some(entry) = resident {
             return Ok((entry, true));
         }
-        let generation = self.generation.load(Ordering::Acquire);
-        let guard = match self.cache.store(key).get_value_or_guard_async(key).await {
-            Ok(item) => {
-                let _ = flight.insert(item.entry.clone());
-                return Ok((item.entry, true));
-            }
-            Err(guard) => guard,
-        };
         let (entry, size_bytes) = loader.await?;
         let submission_id = self.record_write(key, size_bytes);
         if !self.admits_measured_size(size_bytes) {
@@ -537,9 +560,7 @@ impl QuickCacheBackend {
             submission_id,
             type_name,
         };
-        let priority = codec.map(|c| c.memory_priority()).unwrap_or(0);
         self.publish(key, item, priority, generation, Some(guard));
-        let _ = flight.insert(entry.clone());
         Ok((entry, false))
     }
 
@@ -708,7 +729,6 @@ impl CacheBackend for QuickCacheBackend {
             self.generation.fetch_add(1, Ordering::AcqRel);
             let dropped = entries.clear();
             self.cache.clear(&mut resized);
-            self.flights.clear();
             self.cache
                 .set_capacity(self.capacity.load(Ordering::Acquire) as u64, &mut resized);
             self.priority_active.store(false, Ordering::Release);
@@ -910,6 +930,56 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    #[case::existing(true)]
+    #[case::first(false)]
+    #[test]
+    fn guard_obtained_between_quick_release_and_priority_publication(#[case] active: bool) {
+        let key = InternalCacheKey::from_bytes([24; 16]);
+        let mut backend = QuickCacheBackend::with_capacity(128);
+        backend.handoff_pause = Some((key, std::sync::Barrier::new(2), std::sync::Barrier::new(2)));
+        backend.announce_guard = Some((AtomicBool::new(false), std::sync::Barrier::new(2)));
+        let codec = CacheCodec::new("test.handoff", 1, |_, _| Ok(()), |_| Ok(Arc::new(())))
+            .with_memory_priority(2);
+        if active {
+            futures::executor::block_on(backend.insert(
+                &InternalCacheKey::from_bytes([25; 16]),
+                Arc::new(()),
+                8,
+                Some(codec),
+            ));
+        }
+        let owners = AtomicUsize::new(0);
+        let load = || {
+            futures::executor::block_on(backend.get_or_insert(
+                &key,
+                Box::pin(async {
+                    owners.fetch_add(1, Ordering::Relaxed);
+                    // At 126/128 bytes Quick refuses this value on the first transition.
+                    // The priority tier can retain it.
+                    Ok((Arc::new(42u64) as CacheEntry, 110))
+                }),
+                if active { None } else { Some(codec) },
+            ))
+            .unwrap()
+        };
+        std::thread::scope(|scope| {
+            let first = scope.spawn(&load);
+            let (_, ready, resume) = backend.handoff_pause.as_ref().unwrap();
+            ready.wait();
+            assert!(!backend.cache.store(&key).contains_key(&key));
+            let (armed, joined) = backend.announce_guard.as_ref().unwrap();
+            armed.store(true, Ordering::Release);
+            let late = scope.spawn(&load);
+            joined.wait();
+            resume.wait();
+            let a = first.join().unwrap();
+            let b = late.join().unwrap();
+            assert!(!a.1 && b.1 && Arc::ptr_eq(&a.0, &b.0));
+        });
+        assert_eq!(owners.load(Ordering::Relaxed), 1);
+    }
+
     #[test]
     fn ordinary_miss_and_publication_ignore_priority_mutex() {
         let backend = QuickCacheBackend::with_shared_capacity(4096);
@@ -999,7 +1069,6 @@ mod tests {
             &backend.get_resident(&key).await.unwrap(),
             &current.0
         ));
-        assert_eq!(backend.flights.len(), 0);
     }
 
     #[tokio::test]
