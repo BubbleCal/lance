@@ -2540,6 +2540,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
                     let entry = self
                         .load_partition_entry(partition_id, metrics.io_stats())
                         .await?;
+                    B4_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     debug_assert!(
                         !entry.shares_resident_store(),
                         "partition {partition_id} would be cached with memory of a resident store"
@@ -4167,3 +4168,6 @@ async fn reconstruct_typed<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+static B4_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub fn b4_partition_reads() -> u64 { B4_READS.load(std::sync::atomic::Ordering::Relaxed) }

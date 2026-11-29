@@ -2099,3 +2099,7 @@ mod tests {
         }
     }
 }
+
+impl QuickCacheBackend {
+    pub fn b4_single_victim_identity() -> &'static str { shared::B4_SOURCE }
+}
