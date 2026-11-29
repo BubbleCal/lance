@@ -25,3 +25,5 @@ jobs:
           git checkout --detach 25902661bde22d85afb843d305af6a2d93e629ce
           test "$(git rev-parse HEAD)" = 25902661bde22d85afb843d305af6a2d93e629ce
           cargo test --locked --profile ci -p lance-io --no-default-features --features aws --lib object_store::throttle::tests::
+          git checkout --detach "$GITHUB_SHA"
+          cargo check --locked --profile ci -p lance-io --no-default-features --features aws --example b4_mixed --example b4_cancel
