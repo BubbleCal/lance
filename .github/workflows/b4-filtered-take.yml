@@ -1,0 +1,27 @@
+name: Fixed-width late gather regression
+on:
+  push:
+    branches: [exp/b4-filtered-take-ci]
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: 490055ddeb93ea791d0cd9b390cbe7b7c97e8f4c
+          persist-credentials: false
+      - uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5
+        with:
+          tool: protoc
+      - name: Verify worktree and streamed filtered output
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^{tree})" = 42e18ca221a23a50e202540a3ad63528e4d526e3
+          cargo test --profile ci --locked -p lance --lib fixed_width_late_read_batches_keys_before_gathering -- --nocapture | tee regression.log
+          grep -Eq 'test result: ok\. 1 passed;' regression.log
