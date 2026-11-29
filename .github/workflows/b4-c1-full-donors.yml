@@ -1,0 +1,23 @@
+name: Shared cache donor verification
+on:
+  push:
+    branches: [exp/b4-full-donors-ci]
+permissions:
+  contents: read
+jobs:
+  cache:
+    if: github.repository == 'BubbleCal/lance'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+          fetch-depth: 4
+      - uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5
+        with:
+          tool: protoc
+      - name: Verify exact product tree
+        run: |
+          git checkout --detach 9868c69fcfce7aa20b09e4a033550d69e3f9eda0
+          cargo test --locked --profile ci -p lance-core --lib 'cache::quick::'
