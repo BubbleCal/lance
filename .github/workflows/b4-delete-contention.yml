@@ -22,4 +22,4 @@ jobs:
       - name: Run throttle regressions and typecheck both harnesses
         run: |
           cargo test --locked --profile ci -p lance-io --no-default-features --features aws --lib object_store::throttle::tests::
-          cargo check --locked --profile ci -p lance-io --no-default-features --features aws --example b4_mixed --example b4_cancel
+          cargo check --locked --profile ci -p lance-io --no-default-features --features aws --example b4_mixed --example b4_cancel --example b4_tasks
