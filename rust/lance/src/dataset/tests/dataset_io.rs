@@ -5981,3 +5981,118 @@ async fn a_legacy_nullable_primary_key_can_be_repaired_under_mem_wal() {
         .expect("removing the offending rows must not be blocked under MemWAL");
     assert_eq!(dataset.count_rows(None).await.unwrap(), 1);
 }
+
+mod writer_fault_ci {
+    use super::*;
+    use crate::dataset::progress::WriteFragmentProgress;
+    use crate::utils::test::{AmbiguousCommitHandler, AmbiguousFailure};
+    use std::sync::Mutex;
+    use tokio::sync::Notify;
+
+    fn rows(
+        start: i32,
+        end: i32,
+    ) -> RecordBatchIterator<
+        impl Iterator<Item = std::result::Result<RecordBatch, arrow_schema::ArrowError>> + Send,
+    > {
+        let batch = RecordBatch::try_from_iter([(
+            "id",
+            Arc::new(Int32Array::from_iter_values(start..end)) as ArrayRef,
+        )])
+        .unwrap();
+        let schema = batch.schema();
+        RecordBatchIterator::new(std::iter::once(Ok(batch)), schema)
+    }
+    async fn check(uri: &str, version: u64, end: i32) {
+        let ds = Dataset::open(uri).await.unwrap();
+        assert_eq!(ds.version().version, version);
+        let b = ds.scan().try_into_batch().await.unwrap();
+        let a = b.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+        assert_eq!(a.values().as_ref(), (0..end).collect::<Vec<_>>().as_slice());
+    }
+    #[derive(Default, Debug)]
+    struct Barrier {
+        complete: Mutex<Vec<String>>,
+        arrived: Notify,
+        release: Notify,
+    }
+    #[async_trait::async_trait]
+    impl WriteFragmentProgress for Barrier {
+        async fn begin(&self, _: &Fragment) -> Result<()> {
+            Ok(())
+        }
+        async fn complete(&self, f: &Fragment) -> Result<()> {
+            assert_eq!(f.physical_rows, Some(8));
+            self.complete.lock().unwrap().push(f.files[0].path.clone());
+            self.arrived.notify_one();
+            self.release.notified().await;
+            Err(Error::io("b4 deliberate failure after fragment finish"))
+        }
+    }
+    #[rstest]
+    #[case(false)]
+    #[case(true)]
+    #[tokio::test]
+    async fn b4_writer_fault_after_closed_fragment(#[case] cancel: bool) {
+        let dir = TempStdDir::default();
+        let uri = dir.to_str().unwrap();
+        let mut ds = Dataset::write(rows(0, 8), uri, None).await.unwrap();
+        let gate = Arc::new(Barrier::default());
+        let params = WriteParams {
+            max_rows_per_file: 8,
+            max_rows_per_group: 8,
+            progress: gate.clone(),
+            ..Default::default()
+        };
+        {
+            let mut append = Box::pin(ds.append(rows(8, 24), Some(params)));
+            tokio::select! {
+                _=tokio::time::timeout(Duration::from_secs(10),gate.arrived.notified())=> {
+                    assert!(!gate.complete.lock().unwrap().is_empty(),"never reached the first completed fragment");
+                },
+                output=&mut append=>panic!("append returned before the completion barrier: {output:?}")
+            }
+            let key = gate.complete.lock().unwrap()[0].clone();
+            assert!(dir.join("data").join(&key).is_file());
+            check(uri, 1, 8).await;
+            if cancel {
+                drop(append);
+            } else {
+                gate.release.notify_one();
+                let err = tokio::time::timeout(Duration::from_secs(10), append)
+                    .await
+                    .unwrap()
+                    .unwrap_err();
+                assert!(err.to_string().contains("b4 deliberate"));
+                assert!(!dir.join("data").join(&key).exists());
+            }
+            eprintln!(
+                "b4 closed fragment cancel={cancel} unreferenced_file_exists={}",
+                dir.join("data").join(&key).exists()
+            );
+        }
+        check(uri, 1, 8).await;
+        ds.append(rows(8, 24), None).await.unwrap();
+        check(uri, 2, 24).await;
+    }
+    #[tokio::test]
+    async fn b4_writer_fault_manifest_outcome() {
+        let dir = TempStdDir::default();
+        let uri = dir.to_str().unwrap();
+        let handler = Arc::new(AmbiguousCommitHandler::default());
+        let params = || WriteParams {
+            commit_handler: Some(handler.clone()),
+            ..Default::default()
+        };
+        let mut ds = Dataset::write(rows(0, 8), uri, Some(params()))
+            .await
+            .unwrap();
+        handler.fail_next(AmbiguousFailure::FailOutright);
+        assert!(ds.append(rows(8, 24), Some(params())).await.is_err());
+        check(uri, 1, 8).await;
+        handler.fail_next(AmbiguousFailure::LandAndError);
+        let result = ds.append(rows(8, 24), Some(params())).await;
+        eprintln!("b4 lost response returned_success={}", result.is_ok());
+        check(uri, 2, 24).await;
+    }
+}

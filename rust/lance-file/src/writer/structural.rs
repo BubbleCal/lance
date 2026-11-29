@@ -1174,3 +1174,82 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod spill_fault_ci {
+    use super::*;
+    use crate::writer::fault_ci::GateWriter;
+    use lance_core::utils::tempfile::TempObjFile;
+
+    #[rstest::rstest]
+    #[case("slow")]
+    #[case("error")]
+    #[case("cancel")]
+    #[tokio::test]
+    async fn b4_writer_fault_partial_spill(#[case] action: &str) {
+        let store = Arc::new(ObjectStore::local());
+        let guard = TempObjFile::default();
+        let path = guard.as_ref().clone();
+        let page = |i: u64| pbfile::column_metadata::Page {
+            length: 32 + i,
+            priority: i,
+            buffer_offsets: vec![i; 24],
+            ..Default::default()
+        };
+        for attempt in 0..=1 {
+            let mut spill = PageMetadataSpill::new(store.clone(), path.clone(), 2)
+                .await
+                .unwrap();
+            let (writer, gate) = GateWriter::new(spill.writer, false);
+            spill.writer = Box::new(writer);
+            for i in 0..12 {
+                spill.append_page((i % 2) as usize, &page(i)).await.unwrap();
+            }
+            {
+                let mut finish = Box::pin(spill.shutdown_writer());
+                tokio::select! { _=gate.wait()=>(), r=&mut finish=>panic!("returned before sink barrier: {r:?}") }
+                assert_eq!(gate.accepted.load(std::sync::atomic::Ordering::SeqCst), 17);
+                assert!(!store.exists(&path).await.unwrap());
+                if attempt == 0 && action == "cancel" {
+                    drop(finish);
+                    drop(spill);
+                    assert!(!store.exists(&path).await.unwrap());
+                    continue;
+                }
+                let fail = attempt == 0 && action == "error";
+                gate.release(fail);
+                let result = tokio::time::timeout(std::time::Duration::from_secs(10), finish)
+                    .await
+                    .unwrap();
+                if fail {
+                    assert!(result.unwrap_err().to_string().contains("b4 injected"));
+                    drop(spill);
+                    assert!(!store.exists(&path).await.unwrap());
+                    continue;
+                }
+                result.unwrap();
+            }
+            let bytes = store.read_one_all(&path).await.unwrap();
+            for column in 0..2 {
+                let mut recovered = Vec::new();
+                for &(off, len) in &spill.column_chunks[column] {
+                    recovered.extend(
+                        decode_spilled_chunk(
+                            &bytes.slice(off as usize..off as usize + len as usize),
+                        )
+                        .unwrap(),
+                    );
+                }
+                assert_eq!(
+                    recovered,
+                    (column as u64..12).step_by(2).map(page).collect::<Vec<_>>()
+                );
+            }
+            drop(spill);
+            assert!(store.exists(&path).await.unwrap());
+            break;
+        }
+        drop(guard);
+        assert!(!store.exists(&path).await.unwrap());
+    }
+}

@@ -1,0 +1,27 @@
+name: C16 writer fault verification
+on:
+  push:
+    branches: [exp/b4-writer-data-fault-ci]
+permissions:
+  contents: read
+jobs:
+  writer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5
+        with:
+          tool: protoc
+      - name: Verify both short-write boundaries and manifest outcomes
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --profile ci --locked -p lance-file --lib b4_writer_fault -- --test-threads=1 --nocapture | tee file.log
+          grep -Eq 'test result: ok\. 6 passed;' file.log
+          cargo test --profile ci --locked -p lance --lib b4_writer_fault -- --test-threads=1 --nocapture | tee dataset.log
+          grep -Eq 'test result: ok\. 3 passed;' dataset.log
