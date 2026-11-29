@@ -637,3 +637,191 @@ async fn offline_attempt_trace() {
         state.read.controller.current_rate()
     );
 }
+
+mod deadline_observation {
+    use super::*;
+    use futures::FutureExt;
+    use std::time::Instant;
+    use tokio::time::Instant as TokioInstant;
+
+    const PHYSICAL: bool = cfg!(feature = "experimental-s3-read-attempts");
+
+    fn fixture(
+        first_fails: bool,
+        sdk_ms: u64,
+    ) -> (AimdThrottledStore, AimdThrottleState, ScriptedRead) {
+        let state = AimdThrottleState::new(AimdThrottleConfig {
+            read: AimdConfig::default()
+                .with_initial_rate(2.0)
+                .with_min_rate(2.0)
+                .with_max_rate(2.0),
+            burst_capacity: 0,
+            max_retries: 0,
+            ..Default::default()
+        })
+        .unwrap();
+        #[cfg(feature = "experimental-s3-read-attempts")]
+        let state = AimdThrottleState {
+            s3_read_attempts: true,
+            ..state
+        };
+        let transport = ScriptedRead {
+            first_fails,
+            calls: Default::default(),
+        };
+        let target = AmazonS3Builder::new()
+            .with_bucket_name("fixture")
+            .with_region("us-east-1")
+            .with_endpoint("https://accounting.invalid")
+            .with_skip_signature(true)
+            .with_retry(RetryConfig {
+                max_retries: 1,
+                retry_timeout: Duration::from_millis(sdk_ms),
+                backoff: BackoffConfig {
+                    init_backoff: Duration::from_millis(1),
+                    max_backoff: Duration::from_millis(1),
+                    ..Default::default()
+                },
+            })
+            .with_http_connector(AimdHttpConnector::new(transport.clone(), Some(&state)))
+            .build()
+            .unwrap();
+        (
+            AimdThrottledStore::new_with_state(Arc::new(target), state.clone(), true),
+            state,
+            transport,
+        )
+    }
+
+    // Use both time sources in the same callback. Real time is never obtained from a virtual clock.
+    type Trace = Arc<SyncMutex<Vec<(Event, u128, u128)>>>;
+
+    fn observe() -> (CopyDiagnostics, Trace) {
+        let actual = Instant::now();
+        let virtual_time = TokioInstant::now();
+        let trace: Trace = Default::default();
+        let observed = trace.clone();
+        let diag = CopyDiagnostics(Some(Arc::new(move |item| {
+            if !matches!(item.event, Event::Wake | Event::Poll) {
+                observed.lock().unwrap().push((
+                    item.event,
+                    item.at.duration_since(actual).as_micros(),
+                    virtual_time.elapsed().as_micros(),
+                ));
+            }
+        })));
+        (diag, trace)
+    }
+
+    #[tokio::test]
+    async fn finite_sdk_retry_with_actual_time() {
+        for sdk_ms in [250, 3000] {
+            let (store, state, transport) = fixture(true, sdk_ms);
+            let (diag, events) = observe();
+            let result = diag
+                .run(CopyOperation::OpenStream, async {
+                    store.get(&Path::from("file")).await?.bytes().await
+                })
+                .await;
+            let reservations = state.read.bucket.lock().await.accounting_reservations;
+            let events = events.lock().unwrap();
+            let calls = transport.calls.lock().unwrap();
+            let statuses: Vec<_> = calls.iter().map(|(_, _, status)| *status).collect();
+            let sdk_retries = calls.len().checked_sub(1).unwrap();
+            let outcome = result
+                .as_ref()
+                .map(|b| b.as_ref())
+                .map_err(|e| e.to_string());
+            println!(
+                "READ_DEADLINE actual physical={PHYSICAL} sdk_ms={sdk_ms} rate=2 burst=0 reservations={reservations} sdk_retries={sdk_retries} result={outcome:?} transport_status={statuses:?} trace_event_real_us_tokio_us={events:?}"
+            );
+            let elapsed = |target: Event| events.iter().find(|(e, _, _)| *e == target).unwrap().1;
+            assert!(elapsed(Event::PermitAcquired) - elapsed(Event::PermitWaiting) >= 495_000);
+            assert!(
+                !events
+                    .iter()
+                    .any(|(e, _, _)| matches!(e, Event::Backoff { .. }))
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|(e, _, _)| matches!(e, Event::HttpDispatch { .. }))
+                    .count(),
+                calls.len()
+            );
+            assert_eq!(reservations, if PHYSICAL { calls.len() } else { 1 });
+            if PHYSICAL && sdk_ms == 250 {
+                assert_eq!(statuses, [503]);
+                assert!(result.is_err());
+            } else {
+                assert_eq!(statuses, [503, 200]);
+                assert_eq!(result.unwrap(), Bytes::from_static(b"x"));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn canceled_a_followed_by_b() {
+        for cancel_a in [false, true] {
+            let (store, state, transport) = fixture(false, 3000);
+            let a = Path::from("a");
+            let b = Path::from("b");
+            if cancel_a {
+                let (diag, events) = observe();
+                let mut pending = Box::pin(diag.run(CopyOperation::OpenStream, store.get(&a)));
+                assert!(pending.as_mut().now_or_never().is_none());
+                drop(pending);
+                let reservations = state.read.bucket.lock().await.accounting_reservations;
+                let events = events.lock().unwrap();
+                println!(
+                    "READ_DEADLINE cancel_a physical={PHYSICAL} reservations={reservations} trace_event_real_us_tokio_us={events:?}"
+                );
+                assert_eq!(reservations, 1);
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|(e, _, _)| *e == Event::PermitWaiting)
+                        .count(),
+                    1
+                );
+                assert!(!events.iter().any(|(e, _, _)| matches!(
+                    e,
+                    Event::PermitAcquired | Event::HttpDispatch { .. }
+                )));
+                assert!(transport.calls.lock().unwrap().is_empty());
+            }
+            let (diag, events) = observe();
+            let mut pending = Box::pin(diag.run(CopyOperation::OpenStream, store.get(&b)));
+            assert!(pending.as_mut().now_or_never().is_none());
+            let expected_ms = if cancel_a { 1000 } else { 500 };
+            tokio::time::advance(Duration::from_millis(expected_ms - 1)).await;
+            assert!(pending.as_mut().now_or_never().is_none());
+            assert!(transport.calls.lock().unwrap().is_empty());
+            // Auto advance to the timer's real expiration in Tokio time.
+            assert_eq!(
+                pending.await.unwrap().bytes().await.unwrap(),
+                Bytes::from_static(b"x")
+            );
+            let reservations = state.read.bucket.lock().await.accounting_reservations;
+            let events = events.lock().unwrap();
+            let submit = events
+                .iter()
+                .find(|(e, _, _)| *e == Event::Submitted)
+                .unwrap()
+                .2;
+            let dispatch = events
+                .iter()
+                .find(|(e, _, _)| matches!(e, Event::HttpDispatch { .. }))
+                .unwrap()
+                .2;
+            let b_us = dispatch - submit;
+            println!(
+                "READ_DEADLINE b physical={PHYSICAL} canceled_a={cancel_a} reservations={reservations} b_virtual_dispatch_us={b_us} sdk_retries=0 transport_status=[200] result=x trace_event_real_us_tokio_us={events:?}"
+            );
+            let expected_us = u128::from(expected_ms) * 1000;
+            assert!((expected_us..=expected_us + 1000).contains(&b_us));
+            assert_eq!(reservations, 1 + usize::from(cancel_a));
+            assert_eq!(transport.calls.lock().unwrap().len(), 1);
+        }
+    }
+}
