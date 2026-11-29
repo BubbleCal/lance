@@ -60,6 +60,7 @@ nix = { version = "0.31.3", default-features = false, features = ["fs"] }
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation"] }
 
 [dev-dependencies]
+http-body-util = "0.1"
 serde_json.workspace = true
 criterion.workspace = true
 lance-testing.workspace = true
