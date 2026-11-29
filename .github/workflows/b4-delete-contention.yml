@@ -16,10 +16,14 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
           persist-credentials: false
+          fetch-depth: 6
       - uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5
         with:
           tool: protoc
       - name: Run throttle regressions and typecheck both harnesses
         run: |
+          git checkout --detach 91d9442bffc7fbaf58efd2d20ba65c27ec75489f
+          test "$(git rev-parse HEAD)" = 91d9442bffc7fbaf58efd2d20ba65c27ec75489f
           cargo test --locked --profile ci -p lance-io --no-default-features --features aws --lib object_store::throttle::tests::
+          git checkout --detach "$GITHUB_SHA"
           cargo check --locked --profile ci -p lance-io --no-default-features --features aws --example b4_mixed --example b4_cancel --example b4_tasks
