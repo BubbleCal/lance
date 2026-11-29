@@ -1,0 +1,27 @@
+name: Generic DELETE foreground verification
+on:
+  push:
+    branches: [exp/b4-delete-foreground-ci]
+permissions:
+  contents: read
+jobs:
+  check:
+    if: github.repository == 'BubbleCal/lance'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      CARGO_PROFILE_CI_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+          fetch-depth: 6
+      - uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5
+        with:
+          tool: protoc
+      - name: Run throttle regressions and typecheck both harnesses
+        run: |
+          git checkout --detach 25902661bde22d85afb843d305af6a2d93e629ce
+          test "$(git rev-parse HEAD)" = 25902661bde22d85afb843d305af6a2d93e629ce
+          cargo test --locked --profile ci -p lance-io --no-default-features --features aws --lib object_store::throttle::tests::
