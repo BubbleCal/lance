@@ -18,7 +18,8 @@ jobs:
         with:
           tool: protoc
       - name: Observe feature-off control
-        run: cargo test --locked --profile ci -p lance-io --no-default-features --features aws --lib read_accounting:: -- --nocapture --test-threads=1
+        run: |
+          cargo test --locked --profile ci -p lance-io --no-default-features --features aws --lib read_accounting:: -- --nocapture --test-threads=1
       - name: Exercise frozen prototype with identical test cases
         env:
           B4_FROZEN_PROTOTYPE: '1'
@@ -32,4 +33,5 @@ jobs:
           git diff --exit-code HEAD
           cargo test --locked --profile ci -p lance-io --no-default-features --features experimental-s3-read-attempts --lib read_accounting:: -- --nocapture --test-threads=1
       - name: Recheck endpoint gating
-        run: cargo test --locked --profile ci -p lance-io --no-default-features --features experimental-s3-read-attempts --lib test_s3_read_rate_defaults
+        run: |
+          cargo test --locked --profile ci -p lance-io --no-default-features --features experimental-s3-read-attempts --lib test_s3_read_rate_defaults
