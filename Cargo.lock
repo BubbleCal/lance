@@ -5160,6 +5160,7 @@ dependencies = [
  "futures",
  "goosefs-sdk",
  "http 1.5.0",
+ "http-body-util",
  "io-uring",
  "lance-core",
  "lance-namespace",

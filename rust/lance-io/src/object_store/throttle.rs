@@ -1397,6 +1397,11 @@ impl Display for AimdThrottledStore {
 }
 
 impl AimdThrottledStore {
+
+    #[doc(hidden)]
+    pub fn b4_delete_rate(&self) -> f64 {
+        self.delete.controller.current_rate()
+    }
     pub fn new(
         target: Arc<dyn ObjectStore>,
         config: AimdThrottleConfig,
