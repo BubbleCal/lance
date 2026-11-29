@@ -11,7 +11,7 @@ use std::time::Duration;
 
 #[derive(Clone, Debug)]
 struct ScriptedRead {
-    first_fails: bool,
+    initial_failures: usize,
     calls: Arc<SyncMutex<Vec<(String, bool, u16)>>>,
 }
 
@@ -29,7 +29,7 @@ impl HttpService for ScriptedRead {
             url::form_urlencoded::parse(q.as_bytes()).any(|(k, v)| k == "list-type" && v == "2")
         });
         let mut calls = self.calls.lock().unwrap();
-        let status = if calls.is_empty() && self.first_fails {
+        let status = if calls.len() < self.initial_failures {
             503
         } else {
             200
@@ -66,7 +66,7 @@ async fn native_read_accounting() {
             [("none", false, 0), ("sdk", true, 1), ("lance", true, 0)]
         {
             let transport = ScriptedRead {
-                first_fails,
+                initial_failures: usize::from(first_fails),
                 calls: Default::default(),
             };
             let state = AimdThrottleState::new(AimdThrottleConfig {
@@ -647,8 +647,9 @@ mod deadline_observation {
     const PHYSICAL: bool = cfg!(feature = "experimental-s3-read-attempts");
 
     fn fixture(
-        first_fails: bool,
+        failures: usize,
         sdk_ms: u64,
+        credentials: Option<object_store::aws::AwsCredentialProvider>,
     ) -> (AimdThrottledStore, AimdThrottleState, ScriptedRead) {
         let state = AimdThrottleState::new(AimdThrottleConfig {
             read: AimdConfig::default()
@@ -666,16 +667,16 @@ mod deadline_observation {
             ..state
         };
         let transport = ScriptedRead {
-            first_fails,
+            initial_failures: failures,
             calls: Default::default(),
         };
-        let target = AmazonS3Builder::new()
+        let builder = AmazonS3Builder::new()
             .with_bucket_name("fixture")
             .with_region("us-east-1")
             .with_endpoint("https://accounting.invalid")
-            .with_skip_signature(true)
+            .with_skip_signature(credentials.is_none())
             .with_retry(RetryConfig {
-                max_retries: 1,
+                max_retries: failures.max(1),
                 retry_timeout: Duration::from_millis(sdk_ms),
                 backoff: BackoffConfig {
                     init_backoff: Duration::from_millis(1),
@@ -683,9 +684,13 @@ mod deadline_observation {
                     ..Default::default()
                 },
             })
-            .with_http_connector(AimdHttpConnector::new(transport.clone(), Some(&state)))
-            .build()
-            .unwrap();
+            .with_http_connector(AimdHttpConnector::new(transport.clone(), Some(&state)));
+        let target = match credentials {
+            Some(provider) => builder.with_credentials(provider),
+            None => builder,
+        }
+        .build()
+        .unwrap();
         (
             AimdThrottledStore::new_with_state(Arc::new(target), state.clone(), true),
             state,
@@ -715,8 +720,9 @@ mod deadline_observation {
 
     #[tokio::test]
     async fn finite_sdk_retry_with_actual_time() {
-        for sdk_ms in [250, 3000] {
-            let (store, state, transport) = fixture(true, sdk_ms);
+        let frozen = std::env::var_os("B4_FROZEN_PROTOTYPE").is_some();
+        for (sdk_ms, failures) in [(250, 1), (3000, 1), (250, 2), (3000, 2)] {
+            let (store, state, transport) = fixture(failures, sdk_ms, None);
             let (diag, events) = observe();
             let result = diag
                 .run(CopyOperation::OpenStream, async {
@@ -733,7 +739,7 @@ mod deadline_observation {
                 .map(|b| b.as_ref())
                 .map_err(|e| e.to_string());
             println!(
-                "READ_DEADLINE actual physical={PHYSICAL} sdk_ms={sdk_ms} rate=2 burst=0 reservations={reservations} sdk_retries={sdk_retries} result={outcome:?} transport_status={statuses:?} trace_event_real_us_tokio_us={events:?}"
+                "READ_DEADLINE actual physical={PHYSICAL} sdk_ms={sdk_ms} failures={failures} frozen={frozen} rate=2 burst=0 reservations={reservations} sdk_retries={sdk_retries} result={outcome:?} transport_status={statuses:?} trace_event_real_us_tokio_us={events:?}"
             );
             let elapsed = |target: Event| events.iter().find(|(e, _, _)| *e == target).unwrap().1;
             assert!(elapsed(Event::PermitAcquired) - elapsed(Event::PermitWaiting) >= 495_000);
@@ -750,20 +756,69 @@ mod deadline_observation {
                 calls.len()
             );
             assert_eq!(reservations, if PHYSICAL { calls.len() } else { 1 });
-            if PHYSICAL && sdk_ms == 250 {
-                assert_eq!(statuses, [503]);
+            // A later failed dispatch can exhaust the SDK budget while waiting
+            // for its own token, even after the first permit moves outside.
+            let exhausted = PHYSICAL && sdk_ms == 250 && (frozen || failures > 1);
+            let mut expected = vec![503; if frozen && exhausted { 1 } else { failures }];
+            if exhausted {
                 assert!(result.is_err());
             } else {
-                assert_eq!(statuses, [503, 200]);
+                expected.push(200);
                 assert_eq!(result.unwrap(), Bytes::from_static(b"x"));
             }
+            assert_eq!(statuses, expected);
+        }
+    }
+
+    #[derive(Debug)]
+    struct FailedCredentials;
+
+    #[async_trait]
+    impl object_store::client::CredentialProvider for FailedCredentials {
+        type Credential = object_store::aws::AwsCredential;
+
+        async fn get_credential(&self) -> OSResult<Arc<Self::Credential>> {
+            Err(object_store::Error::Generic {
+                store: "fixture",
+                source: "fixture credential failure".into(),
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn requests_rejected_before_native_dispatch() {
+        let frozen = std::env::var_os("B4_FROZEN_PROTOTYPE").is_some();
+        for invalid_range in [false, true] {
+            let (store, state, transport) = fixture(0, 3000, Some(Arc::new(FailedCredentials)));
+            let mut options = GetOptions::default();
+            if invalid_range {
+                options = options.with_range(Some(3..3));
+            }
+            let result = store.get_opts(&Path::from("file"), options).await;
+            let error = result.unwrap_err().to_string();
+            assert_eq!(error.contains("fixture credential failure"), !invalid_range);
+            let permits = state.read.bucket.lock().await.accounting_reservations;
+            let expected = if !PHYSICAL || (!frozen && !invalid_range) {
+                1
+            } else {
+                0
+            };
+            assert_eq!(permits, expected);
+            assert!(transport.calls.lock().unwrap().is_empty());
+            let feedback = state.read.accounting_outcomes.lock().unwrap();
+            if PHYSICAL {
+                assert!(feedback.is_empty());
+            }
+            println!(
+                "READ_FIRST predispatch physical={PHYSICAL} frozen={frozen} invalid_range={invalid_range} permits={permits} dispatch=0 feedback={feedback:?} error={error}"
+            );
         }
     }
 
     #[tokio::test(start_paused = true)]
     async fn canceled_a_followed_by_b() {
         for cancel_a in [false, true] {
-            let (store, state, transport) = fixture(false, 3000);
+            let (store, state, transport) = fixture(0, 3000, None);
             let a = Path::from("a");
             let b = Path::from("b");
             if cancel_a {

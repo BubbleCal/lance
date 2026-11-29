@@ -24,6 +24,8 @@ use std::collections::HashMap;
 use std::fmt::{Debug, Display, Formatter};
 use std::ops::Range;
 use std::sync::Arc;
+#[cfg(feature = "experimental-s3-read-attempts")]
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(any(test, feature = "aws", feature = "azure", feature = "gcp"))]
 use std::sync::{LazyLock, Weak};
 
@@ -979,10 +981,13 @@ impl HttpService for AimdHttpService {
     async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
         #[cfg(feature = "experimental-s3-read-attempts")]
         if let Some(marker) = request.extensions().get::<S3ObjectRead>() {
-            let read = marker.0.clone();
+            let read = marker.throttle.clone();
+            let first = marker.first_permit.swap(false, Ordering::Relaxed);
             let mut request = request;
             request.extensions_mut().remove::<S3ObjectRead>();
-            read.acquire_token().await;
+            if !first {
+                read.acquire_token().await;
+            }
             let (_, result) = self.execute(request).await;
             // Only a provider response describes service capacity. A canceled
             // request or a connection failure has no response to classify.
@@ -1192,7 +1197,11 @@ impl MultipartUpload for ThrottledMultipartUpload {
 // and list calls do not inherit this in-process HTTP extension.
 #[cfg(feature = "experimental-s3-read-attempts")]
 #[derive(Clone)]
-struct S3ObjectRead(Arc<OperationThrottle>);
+struct S3ObjectRead {
+    throttle: Arc<OperationThrottle>,
+    // The SDK clones GetOptions for HTTP retries and body resumption.
+    first_permit: Arc<AtomicBool>,
+}
 
 /// An ObjectStore wrapper that rate-limits operations using per-category token
 /// buckets whose fill rates are controlled by AIMD algorithms.
@@ -1269,6 +1278,22 @@ impl AimdThrottledStore {
             list: state.list,
             native_http_throttling,
         }
+    }
+
+    #[cfg(feature = "experimental-s3-read-attempts")]
+    async fn get_with_first_permit(
+        &self,
+        location: &Path,
+        mut options: GetOptions,
+    ) -> OSResult<GetResult> {
+        if options.range.as_ref().is_none_or(|r| r.is_valid().is_ok()) {
+            self.read.acquire_token().await;
+            options.extensions.insert(S3ObjectRead {
+                throttle: self.read.clone(),
+                first_permit: Arc::new(AtomicBool::new(true)),
+            });
+        }
+        self.target.get_opts(location, options).await
     }
 
     /// Put a paginated lister on the same list budget as this store.
@@ -1367,11 +1392,12 @@ impl ObjectStore for AimdThrottledStore {
     async fn get_opts(&self, location: &Path, options: GetOptions) -> OSResult<GetResult> {
         #[cfg(feature = "experimental-s3-read-attempts")]
         if self.s3_read_attempts {
-            let mut options = options;
-            options.extensions.insert(S3ObjectRead(self.read.clone()));
             return self
                 .read
-                .retry_operation(|| self.target.get_opts(location, options.clone()), false)
+                .retry_operation(
+                    || self.get_with_first_permit(location, options.clone()),
+                    false,
+                )
                 .await;
         }
         self.read
@@ -1391,9 +1417,11 @@ impl ObjectStore for AimdThrottledStore {
                         object_store::coalesce_ranges(
                             ranges,
                             |range| async move {
-                                let mut options = GetOptions::default().with_range(Some(range));
-                                options.extensions.insert(S3ObjectRead(self.read.clone()));
-                                self.target.get_opts(location, options).await?.bytes().await
+                                let options = GetOptions::default().with_range(Some(range));
+                                self.get_with_first_permit(location, options)
+                                    .await?
+                                    .bytes()
+                                    .await
                             },
                             object_store::OBJECT_STORE_COALESCE_DEFAULT,
                         )

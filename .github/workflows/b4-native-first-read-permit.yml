@@ -1,0 +1,35 @@
+name: Compare first native READ permit placement
+on:
+  push:
+    branches:
+      - exp/b4-native-read-first-permit
+permissions:
+  contents: read
+jobs:
+  contracts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5
+        with:
+          tool: protoc
+      - name: Observe feature-off control
+        run: cargo test --locked --profile ci -p lance-io --no-default-features --features aws --lib read_accounting:: -- --nocapture --test-threads=1
+      - name: Exercise frozen prototype with identical test cases
+        env:
+          B4_FROZEN_PROTOTYPE: '1'
+        run: |
+          git restore --source=0c1005cc11aa850cd105b937b7e2a5df61d60fd3 -- rust/lance-io/src/object_store/throttle.rs
+          git diff --exit-code 0c1005cc11aa850cd105b937b7e2a5df61d60fd3 -- rust/lance-io/src/object_store/throttle.rs
+          cargo test --locked --profile ci -p lance-io --no-default-features --features experimental-s3-read-attempts --lib read_accounting:: -- --nocapture --test-threads=1
+      - name: Exercise first-permit candidate
+        run: |
+          git restore -- rust/lance-io/src/object_store/throttle.rs
+          git diff --exit-code HEAD
+          cargo test --locked --profile ci -p lance-io --no-default-features --features experimental-s3-read-attempts --lib read_accounting:: -- --nocapture --test-threads=1
+      - name: Recheck endpoint gating
+        run: cargo test --locked --profile ci -p lance-io --no-default-features --features experimental-s3-read-attempts --lib test_s3_read_rate_defaults
