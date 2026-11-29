@@ -1,0 +1,27 @@
+name: Indexed fragment window contracts
+on:
+  push:
+    branches: [exp/b4-filtered-fragment-window]
+permissions:
+  contents: read
+jobs:
+  contracts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5
+        with:
+          tool: protoc
+      - name: Check window, residual filters, uncovered fragments and deletions
+        shell: bash
+        run: |
+          set -euo pipefail
+          for pattern in indexed_fragment_window_uses_heaviest_physical_projection test_filter_scalar_index test_empty_index_preserves_uncovered_fragments test_with_deleted_rows_stale_index; do
+            cargo test --locked --profile ci -p lance --lib "$pattern" -- --nocapture | tee "$pattern.log"
+            grep -Eq 'test result: ok\. [1-9][0-9]* passed;' "$pattern.log"
+          done
