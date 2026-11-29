@@ -1,0 +1,68 @@
+name: Ordered S3 worker semantic preflight
+on:
+  push:
+    branches: [exp/b4-ordered-s3-preflight]
+permissions:
+  contents: read
+jobs:
+  preflight:
+    if: github.repository == 'BubbleCal/lance'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arm: window-10
+            sha: 2d2b107ffa4b71585739d773d5b60d78e5a54bd8
+            tree: 5f215f5de277307f97d85d152363fcc74e3277d5
+            source: 6492c418bdb1787dfb9686ba69dfbc5fb3b44540b205c7b837a62e81208929b2
+          - arm: ordered
+            sha: 4d383d565c2221b2556747f645b03af79e926f2c
+            tree: 276fee349488400a325c90809412592ee6a5e5c7
+            source: c6d1ddbdbe6a50fb512200b59411bc882ce2d743cc5ed63e1c94320b2b3911ff
+    runs-on: ubuntu-24.04
+    name: ${{ matrix.arm }}
+    timeout-minutes: 80
+    env:
+      B4_PRODUCT_SHA: ${{ matrix.sha }}
+      PRODUCT_TREE: ${{ matrix.tree }}
+      THROTTLE_DIGEST: ${{ matrix.source }}
+      CARGO_PROFILE_CI_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          fetch-depth: 16
+          persist-credentials: false
+      - uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5
+        with:
+          tool: protoc
+      - name: Link and verify the exact worker
+        shell: bash
+        run: |
+          set -euo pipefail
+          pkg="$RUNNER_TEMP/pref"
+          cp -R ci/ordered-s3 "$pkg"
+          git checkout --detach "$B4_PRODUCT_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$PRODUCT_TREE"
+          file=rust/lance-io/src/object_store/throttle.rs
+          python3 "$pkg/probe.py" "$file"
+          printf '%s  %s\n' "$THROTTLE_DIGEST" "$file" | sha256sum -c -
+          mkdir -p rust/lance-io/examples
+          cp "$pkg/workload.rs" rust/lance-io/examples/b4_ordered_s3.rs
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/target-$B4_PRODUCT_SHA"
+          cargo build --locked --profile ci --no-default-features --features aws -p lance-io --example b4_ordered_s3
+          exe="$CARGO_TARGET_DIR/ci/examples/b4_ordered_s3"
+          test -x "$exe"
+          "$exe" linked-throttle > "$RUNNER_TEMP/linked.rs"
+          cmp "$file" "$RUNNER_TEMP/linked.rs"
+          sha256sum "$exe" "$pkg/workload.rs" "$file" "$pkg/probe.py" "$pkg/oracle.py" "$pkg/preflight.py"
+          printf 'B4_EXE=%s\n' "$exe" >> "$GITHUB_ENV"
+      - name: Run finite worker semantics with loopback only
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo unshare --net bash -c '
+            set -euo pipefail
+            ip link set lo up
+            exec setpriv --reuid="$1" --regid="$2" --init-groups env -i PATH=/usr/bin:/bin HOME=/tmp python3 "$3/preflight.py" "$4" "$5"
+          ' preflight "$(id -u)" "$(id -g)" "$RUNNER_TEMP/pref" "$B4_EXE" "$B4_PRODUCT_SHA"
