@@ -202,6 +202,31 @@ mod edges {
             assert!(req.extensions().get::<S3ObjectRead>().is_none());
             let n = self.dispatched.fetch_add(1, Ordering::SeqCst);
             let mut response = ::http::Response::builder().header("etag", "\"v1\"");
+            if self.scenario == "body" {
+                if n == 0 {
+                    let frames = futures::stream::iter([
+                        Ok(http_body::Frame::data(Bytes::from_static(b"x"))),
+                        Err(HttpError::new(
+                            HttpErrorKind::Interrupted,
+                            Error::other("fixture body"),
+                        )),
+                    ]);
+                    return Ok(response
+                        .status(200)
+                        .header("content-length", 2)
+                        .body(HttpResponseBody::new(http_body_util::StreamBody::new(
+                            frames,
+                        )))
+                        .unwrap());
+                }
+                assert_eq!(req.headers()[::http::header::RANGE], "bytes=1-1");
+                return Ok(response
+                    .status(206)
+                    .header("content-length", 1)
+                    .header("content-range", "bytes 1-1/2")
+                    .body(HttpResponseBody::from(Bytes::from_static(b"y")))
+                    .unwrap());
+            }
             if self.scenario == "pending" {
                 return futures::future::pending().await;
             }
@@ -217,7 +242,9 @@ mod edges {
                     Error::other("fixture timeout"),
                 ));
             }
-            let (status, body) = if self.scenario == "always503" {
+            let (status, body) = if matches!(self.scenario, "always503" | "deadline")
+                || (self.scenario == "one503" && n == 0)
+            {
                 (503, "<Error><Code>SlowDown</Code></Error>".to_owned())
             } else if self.scenario == "ranges" {
                 let value = req.headers()[::http::header::RANGE].to_str().unwrap();
@@ -274,6 +301,11 @@ mod edges {
             .with_skip_signature(true)
             .with_retry(RetryConfig {
                 max_retries: sdk,
+                retry_timeout: if scenario == "deadline" {
+                    Duration::ZERO
+                } else {
+                    Duration::from_secs(20)
+                },
                 backoff: BackoffConfig {
                     init_backoff: Duration::from_millis(1),
                     ..Default::default()
@@ -296,6 +328,7 @@ mod edges {
             ("connect", 1, 2, 1, 0),
             ("timeout", 0, 1, 0, 0),
             ("always503", 1, 4, 0, 4),
+            ("deadline", 1, 2, 0, 2),
         ] {
             let (store, state, transport) = fixture(case, sdk, 100);
             let r = store.get(&Path::from("file")).await;
@@ -391,4 +424,216 @@ mod edges {
             assert_eq!(cat.bucket.lock().await.accounting_reservations, 0);
         }
     }
+    #[tokio::test]
+    async fn native_read_attempt_body_retry_after_headers() {
+        let (store, state, transport) = fixture("body", 1, 100);
+        let body = store.get(&Path::from("file")).await.unwrap();
+        assert_eq!(transport.dispatched.load(Ordering::SeqCst), 1);
+        // The resumed request runs while consuming the body, after get() returned.
+        assert_eq!(body.bytes().await.unwrap(), Bytes::from_static(b"xy"));
+        assert_eq!(transport.dispatched.load(Ordering::SeqCst), 2);
+        assert_eq!(state.read.bucket.lock().await.accounting_reservations, 2);
+        assert_eq!(
+            *state.read.accounting_outcomes.lock().unwrap(),
+            vec![RequestOutcome::Success; 2]
+        );
+        println!("READ_EDGE resumed_body dispatch=2 permits=2 result=xy");
+    }
+
+    #[tokio::test]
+    async fn native_read_attempt_provider_selects_only_standard_s3() {
+        use crate::object_store::{
+            ObjectStoreProvider, StorageOptionsAccessor, providers::aws::AwsStoreProvider,
+        };
+        for custom in [false, true] {
+            let transport = TransportFixture {
+                scenario: "one503",
+                dispatched: Default::default(),
+            };
+            let mut opts = HashMap::from([
+                ("region".to_owned(), "us-east-1".to_owned()),
+                ("aws_access_key_id".to_owned(), "test".to_owned()),
+                ("aws_secret_access_key".to_owned(), "test".to_owned()),
+                ("client_max_retries".to_owned(), "1".to_owned()),
+            ]);
+            if custom {
+                opts.insert(
+                    "aws_endpoint".to_owned(),
+                    "https://accounting.invalid".to_owned(),
+                );
+            }
+            let params = ObjectStoreParams {
+                storage_options_accessor: Some(Arc::new(
+                    StorageOptionsAccessor::with_static_options(opts),
+                )),
+                http_connector: Some(Arc::new(transport.clone())),
+                ..Default::default()
+            };
+            let store = AwsStoreProvider
+                .new_store(url::Url::parse("s3://fixture/file").unwrap(), &params)
+                .await
+                .unwrap();
+            let (diag, events) = CopyDiagnostics::recording();
+            let key = Path::from("file");
+            diag.run(CopyOperation::SourceMetadata, store.inner.head(&key))
+                .await
+                .unwrap();
+            let permits = events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e.event == Event::PermitAcquired)
+                .count();
+            assert_eq!(transport.dispatched.load(Ordering::SeqCst), 2);
+            assert_eq!(permits, if custom { 1 } else { 2 });
+            println!("READ_EDGE provider custom={custom} dispatch=2 permits={permits}");
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct TraceService {
+    calls: Arc<SyncMutex<Vec<usize>>>,
+    throttle_every: usize,
+}
+
+impl HttpConnector for TraceService {
+    fn connect(&self, _: &ClientOptions) -> OSResult<HttpClient> {
+        Ok(HttpClient::new(self.clone()))
+    }
+}
+
+#[async_trait]
+impl HttpService for TraceService {
+    async fn call(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+        assert_eq!(req.uri().host(), Some("accounting.invalid"));
+        let id: usize = req
+            .uri()
+            .path()
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let limited = {
+            let mut calls = self.calls.lock().unwrap();
+            calls[id] += 1;
+            self.throttle_every > 0 && id.is_multiple_of(self.throttle_every) && calls[id] == 1
+        };
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let (status, body) = if limited {
+            (503, "<Error><Code>SlowDown</Code></Error>")
+        } else {
+            (200, "x")
+        };
+        Ok(::http::Response::builder()
+            .status(status)
+            .header("etag", "\"obj\"")
+            .header("content-length", body.len())
+            .body(HttpResponseBody::from(body.to_owned()))
+            .unwrap())
+    }
+}
+
+#[tokio::test]
+#[ignore = "bounded synthetic timing on a managed VM"]
+async fn offline_attempt_trace() {
+    const OPERATIONS: usize = 192;
+    let interval: usize = std::env::var("B4_SYNTHETIC_503_INTERVAL")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(matches!(interval, 0 | 4));
+    let fake = TraceService {
+        calls: Arc::new(SyncMutex::new(vec![0; OPERATIONS])),
+        throttle_every: interval,
+    };
+    let state = AimdThrottleState::new(AimdThrottleConfig {
+        burst_capacity: 4,
+        max_retries: 1,
+        min_backoff_ms: 1,
+        max_backoff_ms: 1,
+        read: AimdConfig::default()
+            .with_initial_rate(96.0)
+            .with_min_rate(32.0)
+            .with_additive_increment(16.0)
+            .with_max_rate(160.0)
+            .with_window_duration(Duration::from_millis(250)),
+        ..Default::default()
+    })
+    .unwrap();
+    #[cfg(feature = "experimental-s3-read-attempts")]
+    let state = AimdThrottleState {
+        s3_read_attempts: true,
+        ..state
+    };
+    let target = AmazonS3Builder::new()
+        .with_bucket_name("fixture")
+        .with_region("us-east-1")
+        .with_endpoint("https://accounting.invalid")
+        .with_skip_signature(true)
+        .with_retry(RetryConfig {
+            max_retries: 1,
+            backoff: BackoffConfig {
+                init_backoff: Duration::from_millis(1),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .with_http_connector(AimdHttpConnector::new(fake.clone(), Some(&state)))
+        .build()
+        .unwrap();
+    let store = AimdThrottledStore::new_with_state(Arc::new(target), state.clone(), true);
+    let start = std::time::Instant::now();
+    let mut latencies = futures::stream::iter(0..OPERATIONS)
+        .map(|id| {
+            let store = &store;
+            async move {
+                let began = std::time::Instant::now();
+                assert_eq!(
+                    store
+                        .get(&Path::from(format!("{id}")))
+                        .await
+                        .unwrap()
+                        .bytes()
+                        .await
+                        .unwrap(),
+                    Bytes::from_static(b"x")
+                );
+                began.elapsed().as_nanos() as u64
+            }
+        })
+        .buffer_unordered(8)
+        .collect::<Vec<_>>()
+        .await;
+    let elapsed = start.elapsed().as_secs_f64();
+    let permits = state.read.bucket.lock().await.accounting_reservations;
+    let calls = fake.calls.lock().unwrap();
+    let reached = calls.iter().filter(|&&v| v > 0).count();
+    let physical = calls.iter().sum::<usize>();
+    let expected = OPERATIONS
+        + if interval == 0 {
+            0
+        } else {
+            OPERATIONS.div_ceil(interval)
+        };
+    assert_eq!((reached, physical), (OPERATIONS, expected));
+    let on = cfg!(feature = "experimental-s3-read-attempts");
+    assert_eq!(permits, if on { physical } else { OPERATIONS });
+    let throttled = state
+        .read
+        .accounting_outcomes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|&&v| v == RequestOutcome::Throttled)
+        .count();
+    assert_eq!(throttled, if on { physical - OPERATIONS } else { 0 });
+    latencies.sort_unstable();
+    println!(
+        "READ_OFFLINE on={on} every={interval} completed={OPERATIONS} seconds={elapsed:.6} ops_s={:.3} p99_ns={} physical={physical} permits={permits} throttled={throttled} final_rate={:.1}",
+        OPERATIONS as f64 / elapsed,
+        latencies[(OPERATIONS * 99).div_ceil(100) - 1],
+        state.read.controller.current_rate()
+    );
 }
