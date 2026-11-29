@@ -1,0 +1,29 @@
+name: Filtered scan routing integration
+on:
+  push:
+    branches: [exp/b4-integrated-scan-ci]
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: 8c9dc4ba8fd8b7be400b3cc67aa895b0aaf0cb13
+          persist-credentials: false
+      - uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5
+        with:
+          tool: protoc
+      - name: Verify filtered batches on the candidate tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 8c9dc4ba8fd8b7be400b3cc67aa895b0aaf0cb13
+          test "$(git rev-parse HEAD^{tree})" = ab5e60a919984523a484bcdbc9d360cdac702333
+          cases=(fixed_width_late_read_batches_keys_before_gathering filtered_variable_projection_preserves_automatic_row_batches automatic_byte_batches_follow_the_projected_width test_batch_size_bytes_across_data_files test_filtered_late_materialization_respects_batch_size test_strict_batch_size test_filter_legacy_dataset_with_stable_row_ids test_batch_size_bytes_blob_v2_late_materialization a_measured_dictionary_width_beats_its_key_width a_measured_struct_of_strings_reports_its_measurement)
+          cargo test --profile ci --locked -p lance --lib -- "${cases[@]}" --nocapture | tee results.log
+          for test_name in "${cases[@]}"; do grep -E "test .*::${test_name}(::.*)? \.\.\. ok$" results.log; done
