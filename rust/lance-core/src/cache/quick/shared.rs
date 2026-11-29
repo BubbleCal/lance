@@ -25,11 +25,18 @@ pub(super) type LoadGuard<'a> = quick_cache::sync::PlaceholderGuard<
     EntryLifecycle,
 >;
 
+struct Share {
+    capacity: u64,
+    // True only after a donor search found no idle bytes left in this shard.
+    // A publication, removal, or capacity change can make space again.
+    full: bool,
+}
+
 /// A regular Quick cache, or a set of independent one-shard caches that can
 /// lend capacity. Only admissions and resizes touch the shared budget.
 pub(super) struct Stores {
     stores: Box<[Store]>,
-    shares: Option<Mutex<Vec<u64>>>,
+    shares: Option<Mutex<Vec<Share>>>,
     resized: Option<Arc<Mutex<Vec<QuickEntry>>>>,
 }
 
@@ -79,7 +86,17 @@ impl Stores {
         Self {
             stores,
             resized,
-            shares: shared.then(|| Mutex::new(shares)),
+            shares: shared.then(|| {
+                Mutex::new(
+                    shares
+                        .into_iter()
+                        .map(|capacity| Share {
+                            capacity,
+                            full: false,
+                        })
+                        .collect(),
+                )
+            }),
         }
     }
 
@@ -92,12 +109,26 @@ impl Stores {
         &self.stores[self.index(key)]
     }
 
-    pub(super) fn remove(&self, key: &InternalCacheKey) -> Option<(InternalCacheKey, QuickEntry)> {
-        let _admission = self
+    pub(super) fn remove(
+        &self,
+        key: &InternalCacheKey,
+        expected_submission: Option<u64>,
+    ) -> Option<(InternalCacheKey, QuickEntry)> {
+        let mut shares = self
             .shares
             .as_ref()
             .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()));
-        self.store(key).remove(key)
+        let store = self.store(key);
+        let removed = match expected_submission {
+            Some(id) => store.remove_if(key, |v| v.submission_id == id),
+            None => store.remove(key),
+        };
+        if removed.is_some()
+            && let Some(shares) = &mut shares
+        {
+            shares[self.index(key)].full = false;
+        }
+        removed
     }
 
     // A large guarded load can briefly release its oversized placeholder before
@@ -126,8 +157,9 @@ impl Stores {
         let mut shares = shares.lock().unwrap_or_else(|e| e.into_inner());
         let weight = quick_cache::Weighter::weight(&EntryWeighter, key, &item);
         let target = self.index(key);
+        shares[target].full = false;
         let resident = store.weight();
-        let available = shares[target] - resident;
+        let available = shares[target].capacity - resident;
         let mut reclaimed = false;
         // Quick adds a candidate to the live weight before eviction. A
         // synthetic declared size can exceed what its u64 accumulator can
@@ -145,8 +177,8 @@ impl Stores {
                 quick_cache::Weighter::weight(&EntryWeighter, key, &v)
             });
             let needed = weight.saturating_sub(available + old);
-            if needed > 0 && weight <= shares.iter().sum::<u64>() {
-                if weight > shares[target]
+            if needed > 0 && weight <= shares.iter().map(|share| share.capacity).sum::<u64>() {
+                if weight > shares[target].capacity
                     && let Some(owner) = guard.take()
                 {
                     // Quick checks placeholder identity before checking weight.
@@ -161,11 +193,15 @@ impl Stores {
                 let mut borrowed = 0;
                 for offset in 1..shares.len() {
                     let donor = (target + offset) % shares.len();
-                    let spare = shares[donor] - self.stores[donor].weight();
+                    if shares[donor].full {
+                        continue;
+                    }
+                    let spare = shares[donor].capacity - self.stores[donor].weight();
                     let take = spare.min(needed - borrowed);
+                    shares[donor].full = take == spare;
                     if take > 0 {
-                        shares[donor] -= take;
-                        self.stores[donor].set_capacity(shares[donor].max(1));
+                        shares[donor].capacity -= take;
+                        self.stores[donor].set_capacity(shares[donor].capacity.max(1));
                         borrowed += take;
                     }
                     if borrowed == needed {
@@ -175,22 +211,23 @@ impl Stores {
                 // At capacity, evict locally. Displace another shard's
                 // residents only for an object that cannot fit even by itself.
                 for offset in 1..shares.len() {
-                    let remaining = weight.saturating_sub(shares[target] + borrowed);
+                    let remaining = weight.saturating_sub(shares[target].capacity + borrowed);
                     if remaining == 0 {
                         break;
                     }
                     let donor = (target + offset) % shares.len();
-                    let take = shares[donor].min(remaining);
+                    let take = shares[donor].capacity.min(remaining);
                     if take > 0 {
-                        shares[donor] -= take;
-                        self.stores[donor].set_capacity(shares[donor].max(1));
+                        shares[donor].capacity -= take;
+                        self.stores[donor].set_capacity(shares[donor].capacity.max(1));
                         borrowed += take;
+                        shares[donor].full = false;
                         reclaimed = true;
                     }
                 }
                 if borrowed > 0 {
-                    shares[target] += borrowed;
-                    store.set_capacity(shares[target]);
+                    shares[target].capacity += borrowed;
+                    store.set_capacity(shares[target].capacity);
                 }
             }
         }
@@ -220,15 +257,16 @@ impl Stores {
         let free = capacity.saturating_sub(resident);
         let mut remaining = capacity;
         for (i, (share, store)) in shares.iter_mut().zip(&self.stores).enumerate() {
-            *share = if i as u64 + 1 == count {
+            share.full = false;
+            share.capacity = if i as u64 + 1 == count {
                 remaining
             } else if resident > capacity {
                 (u128::from(store.weight()) * u128::from(capacity) / u128::from(resident)) as u64
             } else {
                 store.weight() + free / count
             };
-            remaining -= *share;
-            store.set_capacity((*share).max(1));
+            remaining -= share.capacity;
+            store.set_capacity(share.capacity.max(1));
         }
         self.take_resized(keep);
     }
@@ -238,10 +276,15 @@ impl Stores {
     }
 
     pub(super) fn clear(&self, keep: &mut Vec<QuickEntry>) {
-        let _admission = self
+        let mut shares = self
             .shares
             .as_ref()
             .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()));
+        if let Some(shares) = &mut shares {
+            for share in shares.iter_mut() {
+                share.full = false;
+            }
+        }
         for store in &self.stores {
             keep.extend(store.drain().map(|(_, entry)| entry));
             // drain removes residents. clear also invalidates loader placeholders.
@@ -286,6 +329,76 @@ mod tests {
 
     use super::*;
     use crate::cache::{CacheBackend, QuickCacheBackend};
+
+    #[tokio::test]
+    async fn a_full_donor_lends_again_after_removal_or_replacement() {
+        for release in ["replace", "remove", "conditional"] {
+            let backend = QuickCacheBackend::build(1024, 2, true);
+            let key = |byte| InternalCacheKey::from_bytes([byte; 16]);
+            let target = key(0);
+            let donor = key(1);
+            let next = key(2);
+            let value = Arc::new(99u64);
+            backend.insert(&donor, value.clone(), 496, None).await;
+            backend.insert(&target, value.clone(), 496, None).await;
+            // A competing admission at full capacity must evict locally.
+            backend.insert(&key(4), value.clone(), 496, None).await;
+            assert!(backend.peek_resident(&donor).await);
+            let resident = if backend.peek_resident(&key(4)).await {
+                key(4)
+            } else {
+                target
+            };
+            match release {
+                "replace" => backend.insert(&donor, value.clone(), 112, None).await,
+                "conditional" => {
+                    let item = backend.cache.store(&donor).peek(&donor).unwrap();
+                    assert!(
+                        backend
+                            .cache
+                            .remove(&donor, Some(item.submission_id + 1))
+                            .is_none()
+                    );
+                    assert!(
+                        backend
+                            .cache
+                            .remove(&donor, Some(item.submission_id))
+                            .is_some()
+                    );
+                }
+                _ => {
+                    assert!(backend.cache.remove(&donor, None).is_some());
+                }
+            }
+            backend.insert(&next, value, 368, None).await;
+            assert!(backend.peek_resident(&resident).await, "{release}");
+            assert!(backend.peek_resident(&next).await, "{release}");
+            assert_eq!(
+                backend.size_bytes().await,
+                if release == "replace" { 1024 } else { 896 }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_borrow_leaves_eviction_slack_available() {
+        let backend = QuickCacheBackend::build(1024, 4, true);
+        let key = |byte| InternalCacheKey::from_bytes([byte; 16]);
+        let value = Arc::new(42u64);
+        for i in 0..4 {
+            backend.insert(&key(i), value.clone(), 240, None).await;
+        }
+        // Borrow 368 bytes for the replacement. Two 256-byte donor entries
+        // are evicted, leaving 144 bytes of spare capacity on the second donor.
+        backend.insert(&key(0), value.clone(), 608, None).await;
+        assert!(backend.peek_resident(&key(0)).await);
+        assert!(backend.peek_resident(&key(3)).await);
+        backend.insert(&key(7), value, 112, None).await;
+        for i in [0, 3, 7] {
+            assert!(backend.peek_resident(&key(i)).await);
+        }
+        assert_eq!(backend.size_bytes().await, 1008);
+    }
 
     #[tokio::test]
     async fn donor_payload_is_dropped_after_admission_and_shard_unlock() {

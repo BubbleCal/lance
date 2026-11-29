@@ -314,7 +314,7 @@ impl QuickCacheBackend {
             {
                 return;
             }
-            let previous = self.cache.remove(&key);
+            let previous = self.cache.remove(&key, None);
             let capacity = self.capacity.load(Ordering::Acquire);
             let mut dropped = Vec::new();
             if !self.priority_active.swap(true, Ordering::AcqRel) {
@@ -329,12 +329,7 @@ impl QuickCacheBackend {
                 for (key, value) in existing {
                     // A concurrent eviction and reload may have replaced this
                     // snapshot with a new value or single-flight placeholder.
-                    if self
-                        .cache
-                        .store(&key)
-                        .remove_if(&key, |current| current.submission_id == value.submission_id)
-                        .is_none()
-                    {
+                    if self.cache.remove(&key, Some(value.submission_id)).is_none() {
                         continue;
                     }
                     let size = key_footprint(&key).saturating_add(value.size_bytes);
