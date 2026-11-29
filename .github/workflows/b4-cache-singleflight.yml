@@ -1,0 +1,20 @@
+name: Cache single-flight verification
+on:
+  push:
+    branches:
+      - exp/b4-priority-singleflight-ci
+permissions:
+  contents: read
+jobs:
+  cache-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5
+        with:
+          tool: protoc
+      - name: Check priority cache contract
+        run: cargo test --profile ci --locked -p lance-core --lib cache::quick::tests:: -- --nocapture

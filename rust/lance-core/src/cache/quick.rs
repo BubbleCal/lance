@@ -115,6 +115,8 @@ impl quick_cache::Lifecycle<InternalCacheKey, QuickEntry> for EntryLifecycle {
 pub struct QuickCacheBackend {
     #[cfg(test)]
     priority_snapshot_pause: Option<(std::sync::Barrier, std::sync::Barrier)>,
+    #[cfg(test)]
+    pause_next_miss: Option<(AtomicBool, std::sync::Barrier, std::sync::Barrier)>,
     cache: shared::Stores,
     capacity: AtomicUsize,
     metrics: Arc<BackendCounters>,
@@ -249,6 +251,8 @@ impl QuickCacheBackend {
         Self {
             #[cfg(test)]
             priority_snapshot_pause: None,
+            #[cfg(test)]
+            pause_next_miss: None,
             cache,
             capacity: AtomicUsize::new(capacity),
             metrics,
@@ -304,9 +308,22 @@ impl QuickCacheBackend {
         priority: u8,
         generation: u64,
     ) {
+        let entries = self.priority.lock().unwrap_or_else(|e| e.into_inner());
+        self.admit_priority_locked(key, item, priority, generation, entries, false);
+    }
+
+    fn admit_priority_locked(
+        &self,
+        key: InternalCacheKey,
+        item: QuickEntry,
+        priority: u8,
+        generation: u64,
+        entries: std::sync::MutexGuard<'_, PriorityEntries<QuickEntry>>,
+        guarded: bool,
+    ) {
         let mut resized = Vec::new();
         let (dropped, replaced, previous) = {
-            let mut entries = self.priority.lock().unwrap_or_else(|e| e.into_inner());
+            let mut entries = entries;
             if self.generation.load(Ordering::Acquire) != generation
                 || entries
                     .peek(&key)
@@ -314,7 +331,14 @@ impl QuickCacheBackend {
             {
                 return;
             }
-            let previous = self.cache.remove(&key);
+            let previous = if guarded {
+                // A fresh placeholder may already have replaced the published one.
+                self.cache
+                    .store(&key)
+                    .remove_if(&key, |value| value.submission_id == item.submission_id)
+            } else {
+                self.cache.remove(&key)
+            };
             let capacity = self.capacity.load(Ordering::Acquire);
             let mut dropped = Vec::new();
             if !self.priority_active.swap(true, Ordering::AcqRel) {
@@ -452,10 +476,28 @@ impl QuickCacheBackend {
         {
             return Ok((value.entry, true));
         }
+        #[cfg(test)]
+        if let Some((armed, missed, resume)) = &self.pause_next_miss
+            && armed.swap(false, Ordering::Relaxed)
+        {
+            missed.wait();
+            resume.wait();
+        }
         let generation = self.generation.load(Ordering::Acquire);
         match self.cache.store(key).get_value_or_guard_async(key).await {
             Ok(value) => Ok((value.entry, true)),
             Err(guard) => {
+                // Another owner may have finished between the first priority
+                // lookup and this guard. Quick cannot retain its value in priority mode.
+                // The first priority publication may still be inside this lock.
+                if let Some(value) = self
+                    .priority
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(key)
+                {
+                    return Ok((value.entry, true));
+                }
                 if let Some(value) = self.cache.published_while_joining(key) {
                     return Ok((value.entry, true));
                 }
@@ -472,15 +514,22 @@ impl QuickCacheBackend {
                     submission_id,
                     type_name,
                 };
+                // Guard release and a possible priority publication must appear
+                // atomic to the late owner above, including the first mode switch.
+                let entries = self.priority.lock().unwrap_or_else(|e| e.into_inner());
                 match self.cache.admit(key, item.clone(), Some(guard)) {
                     Ok(removals) => {
                         if priority > 0 || self.priority_active.load(Ordering::Acquire) {
-                            self.admit_priority(*key, item, priority, generation);
+                            self.admit_priority_locked(
+                                *key, item, priority, generation, entries, true,
+                            );
                         } else {
+                            drop(entries);
                             removals.finish(&self.metrics, Some((*key, submission_id)));
                         }
                     }
                     Err(_) => {
+                        drop(entries);
                         self.metrics.lost_placeholder();
                     }
                 }
@@ -793,6 +842,66 @@ mod tests {
         fn type_name() -> &'static str {
             std::any::type_name::<T>()
         }
+    }
+
+    #[rstest::rstest]
+    #[case::already_active(1024, true)]
+    #[case::first_priority_admission(1024, false)]
+    #[case::disabled(0, true)]
+    #[test]
+    fn late_priority_miss_loads_once(#[case] capacity: usize, #[case] already_active: bool) {
+        let mut backend = QuickCacheBackend::with_shared_capacity(capacity);
+        backend.pause_next_miss = Some((
+            AtomicBool::new(true),
+            std::sync::Barrier::new(2),
+            std::sync::Barrier::new(2),
+        ));
+        let codec = CacheCodec::new("test.late", 1, |_, _| Ok(()), |_| Ok(Arc::new(())))
+            .with_memory_priority(2);
+        let key = InternalCacheKey::from_bytes([1; 16]);
+        let owners = AtomicUsize::new(0);
+        if already_active {
+            futures::executor::block_on(backend.insert(
+                &InternalCacheKey::from_bytes([2; 16]),
+                Arc::new(0u64),
+                8,
+                Some(codec),
+            ));
+        }
+        // Both callers use the same key and codec. A tagged key can activate
+        // priority, and ordinary untagged keys share an already active tier.
+        let request_codec = (!already_active).then_some(codec);
+        let read = || {
+            futures::executor::block_on(backend.get_or_insert(
+                &key,
+                Box::pin(async {
+                    let owner = owners.fetch_add(1, Ordering::Relaxed) + 1;
+                    Ok((Arc::new(owner) as CacheEntry, size_of::<usize>()))
+                }),
+                request_codec,
+            ))
+            .unwrap()
+        };
+        let (first, late) = std::thread::scope(|scope| {
+            // This request passed its initial tier lookup and has yet to join Quick.
+            let late = scope.spawn(&read);
+            let (_, missed, resume) = backend.pause_next_miss.as_ref().unwrap();
+            missed.wait();
+            let first = read();
+            resume.wait();
+            (first, late.join().unwrap())
+        });
+        let count = owners.load(Ordering::Relaxed);
+        eprintln!("capacity={capacity} already_active={already_active} loader_owners={count}");
+        let retained = capacity > 0;
+        assert_eq!(count, if retained { 1 } else { 2 });
+        assert!(!first.1);
+        assert_eq!(late.1, retained);
+        assert_eq!(Arc::ptr_eq(&first.0, &late.0), retained);
+        assert_eq!(
+            futures::executor::block_on(backend.peek_resident(&key)),
+            retained
+        );
     }
 
     #[tokio::test]
