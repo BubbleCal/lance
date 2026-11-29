@@ -1,0 +1,28 @@
+name: Cache loader count control
+on:
+  push:
+    branches:
+      - exp/b4-cache-loader-contract-control
+permissions:
+  contents: read
+jobs:
+  count-loaders:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5
+        with:
+          tool: protoc
+      - name: Measure the unmodified cache's loader count
+        run: |
+          rc=0
+          cargo test --profile ci --locked -p lance-core --lib late_priority_miss_loads_once -- --nocapture --test-threads=1 > "$RUNNER_TEMP/loader-count.log" 2>&1 || rc=$?
+          tail -n 55 "$RUNNER_TEMP/loader-count.log"
+          test "$rc" -eq 101
+          grep -Fq 'capacity=1024 already_active=true loader_owners=2' "$RUNNER_TEMP/loader-count.log"
+          grep -Fq 'capacity=1024 already_active=false loader_owners=2' "$RUNNER_TEMP/loader-count.log"
+          grep -Fq 'capacity=0 already_active=true loader_owners=2' "$RUNNER_TEMP/loader-count.log"
+          grep -Fq '1 passed; 2 failed;' "$RUNNER_TEMP/loader-count.log"
