@@ -125,6 +125,7 @@ pub use doc_set::*;
 pub use flat_search::*;
 pub use format::*;
 use grouping::*;
+pub(super) use grouping::{GROUP_DIRECTORY_V1, PostingFileWriter};
 pub use inverted_index::*;
 pub use partition::*;
 use position_blocks::EncodedPositionBlocks;

@@ -98,8 +98,7 @@ pub struct PostingListReader {
     pub(super) block_size: usize,
     pub(super) positions_layout: PositionsLayout,
 
-    /// Runtime cache groups. Byte boundaries are cached separately from the
-    /// immutable source index and shared by request-local reader handles.
+    /// Runtime cache groups shared by request-local reader handles.
     pub(super) grouping: PostingGrouping,
 
     /// Modern postings contain dense DocIds into the partition document table.
@@ -243,6 +242,9 @@ impl PostingListReader {
             index_cache,
         )
         .await?;
+        if *PERSIST_GROUPS {
+            grouping.restore_from_file(reader.as_ref()).await?;
+        }
         let modern_doc_id_validations = (!is_legacy_layout).then(|| {
             (0..reader.num_rows())
                 .map(|_| AtomicBool::new(false))

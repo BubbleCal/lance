@@ -74,6 +74,40 @@ fn test_byte_groups_cross_read_chunks(#[case] chunk_rows: usize) {
     assert!(planner.push(batch.slice(0, 0), true).unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn test_persisted_byte_groups_reopen_with_matching_budget() {
+    let tmpdir = TempObjDir::default();
+    let store = LanceIndexStore::new(
+        ObjectStore::local().into(),
+        tmpdir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    );
+    // The first two tokens span write batches. Token 3 exceeds the budget
+    // by itself and must leave token 4 for the following group.
+    let batch = sized_posting_batch(&[0, 0, 24, 60, 0, 0]);
+    let mut writer = PostingFileWriter::with_budget(
+        store
+            .new_index_file("posting.lance", batch.schema())
+            .await
+            .unwrap(),
+        Some(64),
+    );
+    writer.write_record_batch(batch.slice(0, 1)).await.unwrap();
+    writer.write_record_batch(batch.slice(1, 5)).await.unwrap();
+    writer.finish().await.unwrap();
+    let reader = store.open_index_file("posting.lance").await.unwrap();
+
+    let matched = PostingGrouping::byte_bounded(64);
+    matched.restore_from_file(reader.as_ref()).await.unwrap();
+    for (token, range) in [(0, (0, 2)), (2, (2, 3)), (3, (3, 4)), (5, (4, 6))] {
+        assert_eq!(matched.range_for_token(token, 6), Some(range));
+    }
+
+    let mismatched = PostingGrouping::byte_bounded(128);
+    mismatched.restore_from_file(reader.as_ref()).await.unwrap();
+    assert_eq!(mismatched.range_for_token(3, 6), Some((0, 6)));
+}
+
 #[test]
 fn test_byte_group_weights_include_impacts_and_exclude_positions() {
     let batch = sized_posting_batch(&[10, 20, 30]);

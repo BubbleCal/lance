@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::scalar::{IndexFile, IndexWriter};
 use lance_core::cache::{CacheCodecImpl, CacheEntryReader, CacheEntryWriter};
 
 pub(super) const DEFAULT_POSTING_GROUP_BYTES: usize = 32 * 1024;
@@ -64,10 +65,109 @@ static GROUP_POLICY: LazyLock<std::result::Result<PostingGroupPolicy, String>> =
             .map_err(|error| error.to_string())
     });
 
-/// Runtime cache ranges. Byte boundaries are learned during prewarm and stored
-/// in the cache, never in the source index. Without that directory, retain the
-/// existing bounded read-ahead policy instead of scanning the entire index or
-/// multiplying cold fuzzy-query requests into singleton reads.
+/// Experimental V3 directory descriptor (byte budget, global buffer index).
+pub(in crate::scalar::inverted) const GROUP_DIRECTORY_V1: &str =
+    "lance:experimental:fts_group_directory_v1";
+pub(super) static PERSIST_GROUPS: LazyLock<bool> = LazyLock::new(|| {
+    std::env::var_os("LANCE_FTS_EXPERIMENTAL_PERSIST_GROUPS").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+});
+
+/// Tracks the greedy byte boundaries without retaining posting batches.
+struct GroupDirectoryBuilder {
+    max_bytes: usize,
+    group_bytes: usize,
+    tokens: u32,
+    ends: Vec<u8>,
+}
+
+impl GroupDirectoryBuilder {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            group_bytes: 0,
+            tokens: 0,
+            ends: Vec::new(),
+        }
+    }
+
+    fn observe(&mut self, batch: &RecordBatch) -> Result<()> {
+        for size in posting_row_bytes(batch)? {
+            if self.group_bytes != 0 && size > self.max_bytes.saturating_sub(self.group_bytes) {
+                self.ends.extend_from_slice(&self.tokens.to_le_bytes());
+                self.group_bytes = 0;
+            }
+            self.group_bytes = self
+                .group_bytes
+                .checked_add(size)
+                .ok_or_else(|| Error::index("posting group buffer size overflows usize"))?;
+            self.tokens = self
+                .tokens
+                .checked_add(1)
+                .ok_or_else(|| Error::index("posting token count exceeds u32"))?;
+        }
+        Ok(())
+    }
+}
+
+pub(in crate::scalar::inverted) struct PostingFileWriter {
+    writer: Box<dyn IndexWriter>,
+    directory: Option<GroupDirectoryBuilder>,
+}
+
+impl PostingFileWriter {
+    pub(in crate::scalar::inverted) fn new(
+        writer: Box<dyn IndexWriter>,
+        format: InvertedListFormatVersion,
+    ) -> Result<Self> {
+        let budget = if format == InvertedListFormatVersion::V3 && *PERSIST_GROUPS {
+            match GROUP_POLICY
+                .as_ref()
+                .map_err(|error| Error::invalid_input(error.clone()))?
+            {
+                PostingGroupPolicy::Bytes(budget) => Some(*budget),
+                PostingGroupPolicy::Tokens(_) => None,
+            }
+        } else {
+            None
+        };
+        Ok(Self::with_budget(writer, budget))
+    }
+
+    pub(super) fn with_budget(writer: Box<dyn IndexWriter>, budget: Option<usize>) -> Self {
+        Self {
+            writer,
+            directory: budget.map(GroupDirectoryBuilder::new),
+        }
+    }
+
+    pub(in crate::scalar::inverted) async fn write_record_batch(
+        &mut self,
+        batch: RecordBatch,
+    ) -> Result<u64> {
+        if let Some(directory) = &mut self.directory {
+            directory.observe(&batch)?;
+        }
+        self.writer.write_record_batch(batch).await
+    }
+
+    pub(in crate::scalar::inverted) async fn finish(mut self) -> Result<IndexFile> {
+        let Some(mut directory) = self.directory.take().filter(|dir| dir.tokens != 0) else {
+            return self.writer.finish().await;
+        };
+        directory
+            .ends
+            .extend_from_slice(&directory.tokens.to_le_bytes());
+        let buffer = self.writer.add_global_buffer(directory.ends.into()).await?;
+        let descriptor = serde_json::to_string(&(directory.max_bytes, buffer))?;
+        self.writer
+            .finish_with_metadata(HashMap::from([(GROUP_DIRECTORY_V1.to_owned(), descriptor)]))
+            .await
+    }
+}
+
+/// Runtime byte boundaries can come from prewarm or an experimental V3
+/// directory. A cold reader without a matching directory uses fixed read-ahead.
 #[derive(Debug, Clone)]
 pub(super) enum PostingGrouping {
     None,
@@ -149,6 +249,39 @@ impl PostingGrouping {
                 self.publish(bounds);
             }
         }
+    }
+
+    pub(super) async fn restore_from_file(&self, reader: &dyn IndexReader) -> Result<()> {
+        let Self::Bytes {
+            max_bytes,
+            boundaries,
+        } = self
+        else {
+            return Ok(());
+        };
+        if boundaries.get().is_some() {
+            return Ok(());
+        }
+        let Some(descriptor) = reader.schema().metadata.get(GROUP_DIRECTORY_V1) else {
+            return Ok(());
+        };
+        let (budget, buffer): (usize, u32) = serde_json::from_str(descriptor).map_err(|err| {
+            Error::index(format!(
+                "invalid experimental posting group directory: {err}"
+            ))
+        })?;
+        if budget != *max_bytes {
+            return Ok(());
+        }
+        let bytes = reader.read_global_buffer(buffer).await?;
+        let bounds = PostingGroupBoundaries::from_bytes(&bytes)?;
+        if bounds.ends.last().map(|end| *end as usize) != Some(reader.num_rows()) {
+            return Err(Error::index(
+                "posting group directory does not cover the partition",
+            ));
+        }
+        self.publish(Arc::new(bounds));
+        Ok(())
     }
 
     pub(super) fn publish(&self, value: Arc<PostingGroupBoundaries>) {
@@ -268,7 +401,12 @@ impl CacheCodecImpl for PostingGroupBoundaries {
                 reader.version()
             )));
         }
-        let bytes = reader.read_raw()?;
+        Self::from_bytes(&reader.read_raw()?)
+    }
+}
+
+impl PostingGroupBoundaries {
+    fn from_bytes(bytes: &[u8]) -> Result<Self> {
         if bytes.is_empty() || bytes.len() % 4 != 0 {
             return Err(Error::io(format!(
                 "invalid posting group boundaries byte length {}",

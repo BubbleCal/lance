@@ -1508,7 +1508,10 @@ impl InnerBuilder {
         schema: SchemaRef,
     ) -> Result<IndexFile> {
         let id = self.id;
-        let mut writer = store.new_index_file(path, schema.clone()).await?;
+        let mut writer = PostingFileWriter::new(
+            store.new_index_file(path, schema.clone()).await?,
+            self.format_version,
+        )?;
         let posting_lists = std::mem::take(&mut self.posting_lists);
 
         log::info!(

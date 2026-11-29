@@ -27,7 +27,9 @@ use super::super::{
 };
 use super::Stop;
 use crate::scalar::IndexReader;
-use crate::scalar::inverted::index::COMPRESSED_POSITION_COL;
+use crate::scalar::inverted::index::{
+    COMPRESSED_POSITION_COL, GROUP_DIRECTORY_V1, PostingFileWriter,
+};
 
 const RETAINED: &str = "retained_bytes";
 const SCRATCH: &str = "scratch_bytes";
@@ -74,7 +76,7 @@ fn posting_schema(
     Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
 }
 
-fn without_position_chunk_hint(schema: Schema) -> Schema {
+fn logical_posting_schema(schema: Schema) -> Schema {
     let fields = schema
         .fields()
         .iter()
@@ -94,7 +96,9 @@ fn without_position_chunk_hint(schema: Schema) -> Schema {
             }
         })
         .collect::<Vec<_>>();
-    Schema::new_with_metadata(fields, schema.metadata().clone())
+    let mut metadata = schema.metadata().clone();
+    metadata.remove(GROUP_DIRECTORY_V1);
+    Schema::new_with_metadata(fields, metadata)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -755,7 +759,7 @@ impl FinalMerge {
                 .open_index_file(&self.target.posting_path(run.id))
                 .await?;
             let input_schema: Schema = reader.schema().into();
-            if without_position_chunk_hint(input_schema)
+            if logical_posting_schema(input_schema)
                 != *inverted_list_schema_for_version_with_block_size(
                     self.with_position,
                     InvertedListFormatVersion::V3,
@@ -781,10 +785,12 @@ impl FinalMerge {
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| Error::invalid_input("FTS partition id allocator overflow"))?
             | self.fragment_mask;
-        let mut writer = self
-            .store
-            .new_index_file(&self.target.posting_path(id), schema.clone())
-            .await?;
+        let mut writer = PostingFileWriter::new(
+            self.store
+                .new_index_file(&self.target.posting_path(id), schema.clone())
+                .await?,
+            InvertedListFormatVersion::V3,
+        )?;
         let mut output_tokens = TokenDictionary::default();
         let mut terms = Terms::new(&tokens)?;
         let mut inputs = Vec::new();
@@ -842,7 +848,6 @@ impl FinalMerge {
             writer.write_record_batch(batch.1).await?;
         }
         let mut files = vec![writer.finish().await?];
-        drop(writer);
         drop(terms);
         drop(tokens);
         drop(postings);
