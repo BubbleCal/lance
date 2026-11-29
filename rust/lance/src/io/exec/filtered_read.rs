@@ -49,6 +49,7 @@ use lance_core::{
     Error, ROW_ADDR, ROW_ADDR_FIELD, ROW_CREATED_AT_VERSION_FIELD, ROW_ID, ROW_ID_FIELD,
     ROW_LAST_UPDATED_AT_VERSION_FIELD, Result, datatypes::Projection,
 };
+use lance_datafusion::chunker::StrictBatchSizeStream;
 use lance_datafusion::planner::Planner;
 use lance_datafusion::utils::{
     DECODE_TIME_METRIC, ExecutionPlanMetricsSetExt, FRAGMENTS_SCANNED_METRIC,
@@ -83,7 +84,9 @@ use crate::dataset::scanner::{
 use crate::dataset::versions;
 
 use super::column_width::{self, MeasuredWidths};
-use super::utils::{IoMetrics, estimated_bytes_per_row, estimated_total_byte_size};
+use super::utils::{
+    IoMetrics, estimated_bytes_per_row, estimated_total_byte_size, schema_fixes_width,
+};
 
 type MaterializedReadBatchFut = futures::future::BoxFuture<'static, Result<MaterializedBlobBatch>>;
 type MaterializedReadBatchesFut =
@@ -3144,6 +3147,12 @@ impl FilteredReadExec {
         let carried_schema =
             Self::carried_schema(source.plan.schema().as_ref(), &self.options.projection);
         let output_schema = self.schema();
+        let fixed_width = self.bytes_per_row.filter(|_| {
+            output_schema
+                .fields()
+                .iter()
+                .all(|field| schema_fixes_width(field.data_type()))
+        });
         let metrics = self.metrics.clone();
         let materialization_context = self.materialization_context.clone();
 
@@ -3161,7 +3170,7 @@ impl FilteredReadExec {
                 partition,
                 materialization_context,
             ));
-            Ok::<_, DataFusionError>(row_stream_read.apply(input_stream))
+            Ok::<_, DataFusionError>(row_stream_read.apply(input_stream, fixed_width))
         })
         .try_flatten();
         Ok(Box::pin(RecordBatchStreamAdapter::new(
@@ -3714,6 +3723,7 @@ impl RowStreamRead {
     fn apply(
         self: Arc<Self>,
         input: SendableRecordBatchStream,
+        fixed_width: Option<f64>,
     ) -> impl Stream<Item = DataFusionResult<RecordBatch>> {
         let batch_target_rows = self
             .source
@@ -3723,7 +3733,23 @@ impl RowStreamRead {
             .unwrap_or_else(|| get_default_batch_size().unwrap_or(BATCH_SIZE_FALLBACK));
         let on_result = self.clone();
         let on_done = self.clone();
-        coalesce_batches(input, batch_target_rows)
+        // Bound the number of input keys before fetching and concatenating their
+        // columns. A row-only coalescer passes large input batches through whole.
+        let fixed_row_limit = self
+            .source
+            .read_options
+            .file_reader_options
+            .as_ref()
+            .and_then(|opts| opts.batch_size_bytes)
+            .zip(fixed_width)
+            .map(|(bytes, width)| ((bytes as f64 / width) as usize).max(1))
+            .filter(|&rows| rows < batch_target_rows);
+        let batches = if let Some(rows) = fixed_row_limit {
+            StrictBatchSizeStream::new(input, rows).left_stream()
+        } else {
+            coalesce_batches(input, batch_target_rows).right_stream()
+        };
+        batches
             .enumerate()
             .map(move |(batch_index, batch)| {
                 let batch = batch?;

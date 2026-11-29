@@ -850,6 +850,55 @@ async fn automatic_byte_batches_follow_the_projected_width() {
 }
 
 #[tokio::test]
+async fn fixed_width_late_read_batches_keys_before_gathering() {
+    const DIM: usize = 1024;
+    const ROWS: i32 = 6400;
+    const BUDGET: usize = 16 * 1024 * 1024;
+
+    let mut dataset = gen_batch()
+        .col("id", array::step::<Int32Type>())
+        .col(
+            "wide",
+            array::cycle_vec(array::step::<Float32Type>(), Dimension::from(DIM as u32)),
+        )
+        .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(3200))
+        .await
+        .unwrap();
+    dataset.delete("id % 97 = 0").await.unwrap();
+    let mut scanner = dataset.scan();
+    scanner
+        .project(&["id", "wide"])
+        .unwrap()
+        .filter("id % 7 != 0")
+        .unwrap()
+        .materialization_style(MaterializationStyle::AllLate);
+    let plan = scanner.explain_plan(false).await.unwrap();
+    assert!(
+        plan.contains("projection=[wide], source=stream(_rowid)"),
+        "{plan}"
+    );
+
+    let mut expected = (0..ROWS).filter(|id| id % 97 != 0 && id % 7 != 0);
+    let mut batches = scanner.try_into_stream().await.unwrap();
+    while let Some(batch) = batches.try_next().await.unwrap() {
+        assert!(batch.num_rows() * (4 + DIM * 4) <= BUDGET);
+        let ids = batch
+            .column_by_name("id")
+            .unwrap()
+            .as_primitive::<Int32Type>();
+        let wide = batch.column_by_name("wide").unwrap().as_fixed_size_list();
+        for (row, id) in ids.values().iter().copied().enumerate() {
+            assert_eq!(Some(id), expected.next());
+            let vector = wide.value(row);
+            let values = vector.as_primitive::<Float32Type>().values();
+            assert_eq!(values[0], (id as usize * DIM) as f32);
+            assert_eq!(values[DIM - 1], ((id as usize + 1) * DIM - 1) as f32);
+        }
+    }
+    assert!(expected.next().is_none());
+}
+
+#[tokio::test]
 async fn test_batch_size_bytes_across_data_files() {
     let num_rows = 300;
     let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
