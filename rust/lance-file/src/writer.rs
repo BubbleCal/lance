@@ -313,3 +313,6 @@ impl FileWriter {
 #[cfg(test)]
 #[path = "writer_tests.rs"]
 pub(crate) mod writer_tests;
+
+#[cfg(test)]
+mod fault_ci;

@@ -3780,6 +3780,75 @@ mod tests {
         assert!(read_binary.value(0).iter().all(|&b| b == 42u8));
     }
 
+    #[rstest]
+    #[case("slow")]
+    #[case("error")]
+    #[case("cancel")]
+    #[tokio::test]
+    async fn b4_writer_fault_partial_footer(#[case] action: &str) {
+        use crate::writer::fault_ci::GateWriter;
+        use std::sync::atomic::Ordering::SeqCst;
+        let fs = FsFixture::default();
+        let (spill_guard, store) = spill_config();
+        let path = spill_guard.as_ref().clone();
+        let batches = make_batches(4, 32, 96);
+        for attempt in 0..=1 {
+            let writer = fs.object_store.create(&fs.tmp_path).await.unwrap();
+            let (writer, gate) = GateWriter::new(writer, true);
+            let schema = LanceSchema::try_from(batches[0].schema().as_ref()).unwrap();
+            let mut writer = create_writer(
+                Box::new(writer),
+                schema,
+                ConcreteFileVersion::V2_1,
+                FileWriterOptions::default(),
+            )
+            .unwrap()
+            .with_page_metadata_spill(store.clone(), path.clone());
+            writer.add_schema_metadata("foo", "bar");
+            for batch in &batches {
+                writer.write_batch(batch).await.unwrap();
+            }
+            let mut finish = Box::pin(writer.finish());
+            tokio::select! { _=gate.wait()=>(), r=&mut finish=>panic!("returned before footer barrier: {r:?}") }
+            // The sink has accepted the page/footer prefix and two magic bytes.
+            assert!(gate.accepted.load(SeqCst) > 4);
+            assert!(store.read_one_all(&path).await.unwrap().len() > 17);
+            assert!(!store.exists(&fs.tmp_path).await.unwrap());
+            if attempt == 0 && action == "cancel" {
+                drop(finish);
+                drop(writer);
+                assert!(store.exists(&path).await.unwrap());
+                continue;
+            }
+            let fail = attempt == 0 && action == "error";
+            gate.release(fail);
+            let result = tokio::time::timeout(std::time::Duration::from_secs(10), finish)
+                .await
+                .unwrap();
+            if fail {
+                assert!(result.unwrap_err().to_string().contains("b4 injected"));
+                drop(writer);
+                assert!(!store.exists(&fs.tmp_path).await.unwrap());
+                continue;
+            }
+            assert_eq!(result.unwrap().num_rows, 384);
+            drop(writer);
+            let got = crate::testing::read_lance_file(
+                &fs,
+                Arc::<DecoderPlugins>::default(),
+                FilterExpression::no_filter(),
+            )
+            .await;
+            assert_eq!(
+                arrow_select::concat::concat_batches(&batches[0].schema(), &got).unwrap(),
+                arrow_select::concat::concat_batches(&batches[0].schema(), &batches).unwrap()
+            );
+            break;
+        }
+        drop(spill_guard);
+        assert!(!store.exists(&path).await.unwrap());
+    }
+
     fn spill_config() -> (TempObjFile, Arc<ObjectStore>) {
         let spill_path = TempObjFile::default();
         (spill_path, Arc::new(ObjectStore::local()))
