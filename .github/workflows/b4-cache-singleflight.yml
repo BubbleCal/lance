@@ -17,4 +17,5 @@ jobs:
         with:
           tool: protoc
       - name: Check priority cache contract
-        run: cargo test --profile ci --locked -p lance-core --lib cache::quick::tests:: -- --nocapture
+        run: |
+          cargo test --profile ci --locked -p lance-core --lib cache::quick::tests:: -- --nocapture
