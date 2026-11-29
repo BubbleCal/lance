@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::fmt::{Debug, Display, Formatter};
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 #[cfg(any(test, feature = "aws", feature = "azure", feature = "gcp"))]
 use std::sync::{LazyLock, Weak};
 
@@ -339,10 +339,101 @@ impl Drop for DeleteWait<'_> {
     }
 }
 
+/// Local foreground pressure as observed by handles sharing a generic controller.
+struct ForegroundDemand {
+    epoch: tokio::time::Instant,
+    active: AtomicUsize,
+    through_us: AtomicU64,
+}
+
+impl Default for ForegroundDemand {
+    fn default() -> Self {
+        Self {
+            epoch: tokio::time::Instant::now(),
+            active: 0.into(),
+            through_us: 0.into(),
+        }
+    }
+}
+
+impl ForegroundDemand {
+    fn now_us(&self) -> u64 {
+        self.epoch.elapsed().as_micros() as u64
+    }
+
+    fn enter(&self) -> ForegroundRequest<'_> {
+        self.active.fetch_add(1, Ordering::AcqRel);
+        ForegroundRequest {
+            demand: self,
+            start_us: self.now_us(),
+        }
+    }
+
+    fn competing(&self) -> bool {
+        if self.active.load(Ordering::Acquire) != 0 {
+            return true;
+        }
+        let until = self.through_us.load(Ordering::Acquire);
+        until != 0 && self.now_us() < until
+    }
+}
+
+struct ForegroundRequest<'a> {
+    demand: &'a ForegroundDemand,
+    start_us: u64,
+}
+
+impl Drop for ForegroundRequest<'_> {
+    fn drop(&mut self) {
+        let now = self.demand.now_us();
+        // Hold the narrower window between adjacent foreground calls. Bound
+        // the history so a slow or cancelled call cannot prolong it indefinitely.
+        let hold = now
+            .saturating_sub(self.start_us)
+            .saturating_mul(2)
+            .min(1_000_000);
+        self.demand
+            .through_us
+            .fetch_max(now.saturating_add(hold), Ordering::Release);
+        self.demand.active.fetch_sub(1, Ordering::Release);
+    }
+}
+
+#[derive(Default)]
+struct DeleteDepth {
+    active: AtomicUsize,
+    changed: tokio::sync::Notify,
+}
+
+impl DeleteDepth {
+    async fn enter(self: &Arc<Self>, foreground: &ForegroundDemand) -> DeleteSlot {
+        // This ordered stream has one input poller. Each independent stream
+        // retains its own progress allowance when a different stream is paused.
+        while self.active.load(Ordering::Acquire) >= 10 && foreground.competing() {
+            tokio::select! {
+                _ = self.changed.notified() => {},
+                _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {},
+            }
+        }
+        self.active.fetch_add(1, Ordering::Relaxed);
+        DeleteSlot(self.clone())
+    }
+}
+
+struct DeleteSlot(Arc<DeleteDepth>);
+
+impl Drop for DeleteSlot {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::Release);
+        self.0.changed.notify_one();
+    }
+}
+
 /// Per-category throttle state: an AIMD controller paired with a token bucket.
 struct OperationThrottle {
     controller: AimdController,
     waiting_deletes: AtomicUsize,
+    foreground: ForegroundDemand,
     bucket: Mutex<TokenBucketState>,
     burst_capacity: f64,
     max_retries: usize,
@@ -363,6 +454,7 @@ impl OperationThrottle {
         Ok(Self {
             controller,
             waiting_deletes: AtomicUsize::new(0),
+            foreground: ForegroundDemand::default(),
             bucket: Mutex::new(TokenBucketState {
                 tokens: burst_capacity,
                 last_refill: tokio::time::Instant::now(),
@@ -1387,6 +1479,7 @@ impl ObjectStore for AimdThrottledStore {
         bytes: PutPayload,
         opts: PutOptions,
     ) -> OSResult<PutResult> {
+        let _demand = (!self.native_http_throttling).then(|| self.delete.foreground.enter());
         self.write
             .throttled(|| self.target.put_opts(location, bytes.clone(), opts.clone()))
             .await
@@ -1409,12 +1502,14 @@ impl ObjectStore for AimdThrottledStore {
     }
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> OSResult<GetResult> {
+        let _demand = (!self.native_http_throttling).then(|| self.delete.foreground.enter());
         self.read
             .throttled(|| self.target.get_opts(location, options.clone()))
             .await
     }
 
     async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> OSResult<Vec<Bytes>> {
+        let _demand = (!self.native_http_throttling).then(|| self.delete.foreground.enter());
         self.read
             .throttled(|| self.target.get_ranges(location, ranges))
             .await
@@ -1465,15 +1560,17 @@ impl ObjectStore for AimdThrottledStore {
         let delete = Arc::clone(&self.delete);
         let stream = Arc::new(AtomicUsize::new(0));
         let initial_stream = stream.clone();
+        let depth = Arc::new(DeleteDepth::default());
         locations
             .then(move |location| {
                 let admission = Arc::clone(&admission);
                 let stream = initial_stream.clone();
+                let depth = depth.clone();
                 async move {
-                    if location.is_ok() {
-                        admission.acquire_generic_delete_token(&stream).await;
-                    }
-                    location
+                    let location = location?;
+                    let slot = depth.enter(&admission.foreground).await;
+                    admission.acquire_generic_delete_token(&stream).await;
+                    Ok::<_, object_store::Error>((location, slot))
                 }
             })
             .map(move |location| {
@@ -1481,7 +1578,7 @@ impl ObjectStore for AimdThrottledStore {
                 let delete = Arc::clone(&delete);
                 let stream = stream.clone();
                 async move {
-                    let location = location?;
+                    let (location, _slot) = location?;
                     delete
                         .run_after_token(
                             || target.delete(&location),
@@ -2412,6 +2509,31 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn generic_foreground_pressure_respects_local_depth_and_expires() {
+        use futures::FutureExt;
+        use std::time::Duration;
+        let meter = ForegroundDemand::default();
+        let stream = Arc::new(DeleteDepth::default());
+        let peer = Arc::new(DeleteDepth::default());
+        let mut slots = Vec::new();
+        for _ in 0..12 {
+            slots.push(stream.enter(&meter).await);
+        }
+        let read = meter.enter();
+        assert!(stream.enter(&meter).now_or_never().is_none());
+        let _peer_slot = peer.enter(&meter).await;
+        while slots.len() >= 10 {
+            slots.pop();
+        }
+        slots.push(stream.enter(&meter).await);
+        tokio::time::advance(Duration::from_millis(50)).await;
+        drop(read);
+        assert!(stream.enter(&meter).now_or_never().is_none());
+        tokio::time::advance(Duration::from_millis(101)).await;
+        let _expanded = stream.enter(&meter).await;
     }
 
     #[tokio::test(start_paused = true)]
