@@ -24,6 +24,7 @@ use std::collections::HashMap;
 use std::fmt::{Debug, Display, Formatter};
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(any(test, feature = "aws", feature = "azure", feature = "gcp"))]
 use std::sync::{LazyLock, Weak};
 
@@ -313,11 +314,35 @@ struct TokenBucketState {
     tokens: f64,
     last_refill: tokio::time::Instant,
     rate: f64,
+    last_delete_stream: std::sync::Weak<AtomicUsize>,
+}
+
+/// Count only attempts currently blocked on the shared DELETE bucket. A
+/// dropped stream or retry removes its contribution immediately.
+struct DeleteWait<'a> {
+    total: &'a AtomicUsize,
+    local: &'a AtomicUsize,
+}
+
+impl<'a> DeleteWait<'a> {
+    fn new(total: &'a AtomicUsize, local: &'a AtomicUsize) -> Self {
+        total.fetch_add(1, Ordering::Relaxed);
+        local.fetch_add(1, Ordering::Relaxed);
+        Self { total, local }
+    }
+}
+
+impl Drop for DeleteWait<'_> {
+    fn drop(&mut self) {
+        self.local.fetch_sub(1, Ordering::Relaxed);
+        self.total.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Per-category throttle state: an AIMD controller paired with a token bucket.
 struct OperationThrottle {
     controller: AimdController,
+    waiting_deletes: AtomicUsize,
     bucket: Mutex<TokenBucketState>,
     burst_capacity: f64,
     max_retries: usize,
@@ -337,10 +362,12 @@ impl OperationThrottle {
         let controller = AimdController::new(aimd_config)?;
         Ok(Self {
             controller,
+            waiting_deletes: AtomicUsize::new(0),
             bucket: Mutex::new(TokenBucketState {
                 tokens: burst_capacity,
                 last_refill: tokio::time::Instant::now(),
                 rate: initial_rate,
+                last_delete_stream: Default::default(),
             }),
             burst_capacity,
             max_retries,
@@ -384,8 +411,10 @@ impl OperationThrottle {
     /// bucket lock lets another stream progress while a consumer is paused,
     /// and a cancelled waiter leaves no future reservation. Recheck the rate
     /// at wakeup so a queued path respects a concurrent slowdown.
-    async fn acquire_generic_delete_token(&self) {
+    async fn acquire_generic_delete_token(&self, stream: &Arc<AtomicUsize>) {
         record_current(|| CopyOperationEvent::PermitWaiting);
+        let mut waiting = None;
+        let mut yielded = false;
         loop {
             let mut bucket = self.bucket.lock().await;
             let now = tokio::time::Instant::now();
@@ -393,6 +422,22 @@ impl OperationThrottle {
             let available =
                 (bucket.tokens + elapsed * bucket.rate).min(self.burst_capacity.max(1.0));
             if available >= 1.0 {
+                let other_waits =
+                    self.waiting_deletes.load(Ordering::Relaxed) > stream.load(Ordering::Relaxed);
+                // Give a competing stream one scheduling turn when this
+                // stream just took a permit. A paused consumer cannot hold it.
+                if !yielded
+                    && other_waits
+                    && std::ptr::eq(bucket.last_delete_stream.as_ptr(), Arc::as_ptr(stream))
+                {
+                    yielded = true;
+                    drop(bucket);
+                    tokio::task::yield_now().await;
+                    continue;
+                }
+                if !std::ptr::eq(bucket.last_delete_stream.as_ptr(), Arc::as_ptr(stream)) {
+                    bucket.last_delete_stream = Arc::downgrade(stream);
+                }
                 bucket.tokens = available - 1.0;
                 bucket.last_refill = now;
                 drop(bucket);
@@ -400,6 +445,8 @@ impl OperationThrottle {
                 return;
             }
             let wait = std::time::Duration::from_secs_f64((1.0 - available) / bucket.rate);
+            waiting.get_or_insert_with(|| DeleteWait::new(&self.waiting_deletes, stream));
+            yielded = false;
             drop(bucket);
             tokio::time::sleep(wait).await;
         }
@@ -1416,12 +1463,15 @@ impl ObjectStore for AimdThrottledStore {
         let target = Arc::clone(&self.target);
         let admission = Arc::clone(&self.delete);
         let delete = Arc::clone(&self.delete);
+        let stream = Arc::new(AtomicUsize::new(0));
+        let initial_stream = stream.clone();
         locations
             .then(move |location| {
                 let admission = Arc::clone(&admission);
+                let stream = initial_stream.clone();
                 async move {
                     if location.is_ok() {
-                        admission.acquire_generic_delete_token().await;
+                        admission.acquire_generic_delete_token(&stream).await;
                     }
                     location
                 }
@@ -1429,12 +1479,13 @@ impl ObjectStore for AimdThrottledStore {
             .map(move |location| {
                 let target = Arc::clone(&target);
                 let delete = Arc::clone(&delete);
+                let stream = stream.clone();
                 async move {
                     let location = location?;
                     delete
                         .run_after_token(
                             || target.delete(&location),
-                            || delete.acquire_generic_delete_token(),
+                            || delete.acquire_generic_delete_token(&stream),
                         )
                         .await?;
                     Ok(location)
@@ -2361,6 +2412,29 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn constrained_delete_stream_yields_to_a_waiting_peer() {
+        use futures::FutureExt;
+        use std::time::Duration;
+
+        let throttle =
+            OperationThrottle::new(AimdConfig::default().with_initial_rate(1.0), 1.0, 0, 0, 0)
+                .unwrap();
+        let first = Arc::new(AtomicUsize::new(0));
+        let second = Arc::new(AtomicUsize::new(0));
+        throttle.acquire_generic_delete_token(&first).await;
+        let mut a = Box::pin(throttle.acquire_generic_delete_token(&first));
+        let mut b = Box::pin(throttle.acquire_generic_delete_token(&second));
+        assert!(a.as_mut().now_or_never().is_none());
+        assert!(b.as_mut().now_or_never().is_none());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        // Even if the last winner is polled first, its peer can consume this permit.
+        assert!(a.as_mut().now_or_never().is_none());
+        assert!(b.as_mut().now_or_never().is_some());
+        drop(a);
+        assert_eq!(throttle.waiting_deletes.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test(start_paused = true)]
