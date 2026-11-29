@@ -1593,7 +1593,7 @@ impl ObjectStore for AimdThrottledStore {
                 let stream = stream.clone();
                 async move {
                     let (location, slot) = location?;
-                    delete
+                    let outcome = delete
                         .run_after_token(
                             || async {
                                 let started = tokio::time::Instant::now();
@@ -1605,11 +1605,15 @@ impl ObjectStore for AimdThrottledStore {
                             },
                             || delete.acquire_generic_delete_token(&stream),
                         )
-                        .await?;
-                    Ok(location)
+                        .await;
+                    // A completed request still occupies ordered lookahead until the
+                    // consumer receives it. A stalled stream then releases DELETE
+                    // tokens to its peers without reserving them for more input.
+                    Ok((slot, outcome.map(|()| location)))
                 }
             })
             .buffered(window)
+            .map(|result| result.and_then(|(_slot, outcome)| outcome))
             .boxed()
     }
 
