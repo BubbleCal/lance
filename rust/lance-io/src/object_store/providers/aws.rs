@@ -87,9 +87,13 @@ impl ResolvedS3StorageOptions {
         effective_s3_endpoint(&self.options)
     }
 
+    fn standard_native(&self, is_s3_express: bool, use_opendal: bool) -> bool {
+        !is_s3_express && !use_opendal && self.effective_endpoint().is_none()
+    }
+
     fn throttle_defaults(&self, is_s3_express: bool, use_opendal: bool) -> AimdThrottleConfig {
         let defaults = AimdThrottleConfig::default();
-        if is_s3_express || use_opendal || self.effective_endpoint().is_some() {
+        if !self.standard_native(is_s3_express, use_opendal) {
             return defaults;
         }
         // A bucket may spread reads across several partitioned prefixes. Keep
@@ -295,6 +299,12 @@ impl ObjectStoreProvider for AwsStoreProvider {
             self.calculate_object_store_prefix(&base_path, params.storage_options())?;
         let throttle_defaults = resolved_s3_options.throttle_defaults(is_s3_express, use_opendal);
         let throttle_state = shared_throttle_state(&store_prefix, params, throttle_defaults)?;
+        #[cfg(feature = "experimental-s3-read-attempts")]
+        let throttle_state = throttle_state.map(|mut state| {
+            state.s3_read_attempts =
+                resolved_s3_options.standard_native(is_s3_express, use_opendal);
+            state
+        });
 
         let (inner, paginated_lister) = if use_opendal {
             reject_http_connector_for_opendal(params)?;

@@ -443,27 +443,41 @@ impl OperationThrottle {
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = OSResult<T>>,
     {
+        self.retry_operation(f, true).await
+    }
+
+    // The SDK and Lance retain ownership of their original retry loops. An
+    // operation marked for physical accounting only delegates its permit and feedback.
+    async fn retry_operation<T, F, Fut>(&self, f: F, account_here: bool) -> OSResult<T>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = OSResult<T>>,
+    {
         for attempt in 0..=self.max_retries {
-            self.acquire_token().await;
+            if account_here {
+                self.acquire_token().await;
+            }
             let result = f().await;
-            let outcome = match &result {
-                Ok(_) => RequestOutcome::Success,
-                Err(err) if is_throttle_error(err) => {
-                    debug!(
-                        target: TRACE_OBJECT_STORE_THROTTLE,
-                        error = %err,
-                        "Throttle error detected"
-                    );
-                    RequestOutcome::Throttled
-                }
-                Err(_) => RequestOutcome::Success, // Non-throttle errors don't indicate capacity problems
-            };
-            let error = result
-                .as_ref()
-                .err()
-                .map(|error| error as &dyn std::fmt::Display);
-            let new_rate = self.record_outcome(outcome, error);
-            self.update_bucket_rate(new_rate).await;
+            if account_here {
+                let outcome = match &result {
+                    Ok(_) => RequestOutcome::Success,
+                    Err(err) if is_throttle_error(err) => {
+                        debug!(
+                            target: TRACE_OBJECT_STORE_THROTTLE,
+                            error = %err,
+                            "Throttle error detected"
+                        );
+                        RequestOutcome::Throttled
+                    }
+                    Err(_) => RequestOutcome::Success, // Non-throttle errors don't indicate capacity problems
+                };
+                let error = result
+                    .as_ref()
+                    .err()
+                    .map(|error| error as &dyn std::fmt::Display);
+                let new_rate = self.record_outcome(outcome, error);
+                self.update_bucket_rate(new_rate).await;
+            }
 
             match &result {
                 Err(err) if is_throttle_error(err) && attempt < self.max_retries => {
@@ -500,6 +514,8 @@ impl Debug for OperationThrottle {
 
 #[derive(Clone)]
 pub(crate) struct AimdThrottleState {
+    #[cfg(feature = "experimental-s3-read-attempts")]
+    pub(super) s3_read_attempts: bool,
     read: Arc<OperationThrottle>,
     write: Arc<OperationThrottle>,
     delete: Arc<OperationThrottle>,
@@ -523,6 +539,8 @@ impl AimdThrottleState {
         let min_backoff_ms = config.min_backoff_ms;
         let max_backoff_ms = config.max_backoff_ms;
         Ok(Self {
+            #[cfg(feature = "experimental-s3-read-attempts")]
+            s3_read_attempts: false,
             read: Arc::new(OperationThrottle::new(
                 config.read,
                 burst_capacity,
@@ -579,6 +597,9 @@ struct WeakThrottleState {
 impl WeakThrottleState {
     fn upgrade(&self) -> Option<AimdThrottleState> {
         Some(AimdThrottleState {
+            // The provider selects the mode per store after retrieving its shared budgets.
+            #[cfg(feature = "experimental-s3-read-attempts")]
+            s3_read_attempts: false,
             read: self.read.upgrade()?,
             write: self.write.upgrade()?,
             delete: self.delete.upgrade()?,
@@ -956,6 +977,25 @@ impl AimdHttpService {
 #[async_trait]
 impl HttpService for AimdHttpService {
     async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        #[cfg(feature = "experimental-s3-read-attempts")]
+        if let Some(marker) = request.extensions().get::<S3ObjectRead>() {
+            let read = marker.0.clone();
+            let mut request = request;
+            request.extensions_mut().remove::<S3ObjectRead>();
+            read.acquire_token().await;
+            let (_, result) = self.execute(request).await;
+            // Only a provider response describes service capacity. A canceled
+            // request or a connection failure has no response to classify.
+            if let Ok(response) = &result {
+                let outcome = match response.status().as_u16() {
+                    429 | 503 => RequestOutcome::Throttled,
+                    _ => RequestOutcome::Success,
+                };
+                let rate = read.record_outcome(outcome, None);
+                read.update_bucket_rate(rate).await;
+            }
+            return result;
+        }
         if let Some(delete) = self.delete.as_ref().filter(|_| is_delete_request(&request)) {
             // The cloud client owns retry and bulk response handling. Each HTTP
             // attempt draws one token, including retries of a bulk request.
@@ -1148,6 +1188,12 @@ impl MultipartUpload for ThrottledMultipartUpload {
     }
 }
 
+// GetOptions are attached only to the S3 data request. Credentials, discovery
+// and list calls do not inherit this in-process HTTP extension.
+#[cfg(feature = "experimental-s3-read-attempts")]
+#[derive(Clone)]
+struct S3ObjectRead(Arc<OperationThrottle>);
+
 /// An ObjectStore wrapper that rate-limits operations using per-category token
 /// buckets whose fill rates are controlled by AIMD algorithms.
 ///
@@ -1167,6 +1213,8 @@ impl MultipartUpload for ThrottledMultipartUpload {
 /// This is not perfect but probably as close as we can get without moving the throttle into
 /// the object_store crate itself.
 pub struct AimdThrottledStore {
+    #[cfg(feature = "experimental-s3-read-attempts")]
+    s3_read_attempts: bool,
     target: Arc<dyn ObjectStore>,
     read: Arc<OperationThrottle>,
     write: Arc<OperationThrottle>,
@@ -1213,6 +1261,8 @@ impl AimdThrottledStore {
     ) -> Self {
         Self {
             target,
+            #[cfg(feature = "experimental-s3-read-attempts")]
+            s3_read_attempts: state.s3_read_attempts,
             read: state.read,
             write: state.write,
             delete: state.delete,
@@ -1315,12 +1365,43 @@ impl ObjectStore for AimdThrottledStore {
     }
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> OSResult<GetResult> {
+        #[cfg(feature = "experimental-s3-read-attempts")]
+        if self.s3_read_attempts {
+            let mut options = options;
+            options.extensions.insert(S3ObjectRead(self.read.clone()));
+            return self
+                .read
+                .retry_operation(|| self.target.get_opts(location, options.clone()), false)
+                .await;
+        }
         self.read
             .throttled(|| self.target.get_opts(location, options.clone()))
             .await
     }
 
     async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> OSResult<Vec<Bytes>> {
+        #[cfg(feature = "experimental-s3-read-attempts")]
+        if self.s3_read_attempts {
+            // AmazonS3 currently uses ObjectStore's default coalescer. Preserve
+            // the grouping, result order and whole-operation Lance retry boundary.
+            return self
+                .read
+                .retry_operation(
+                    || {
+                        object_store::coalesce_ranges(
+                            ranges,
+                            |range| async move {
+                                let mut options = GetOptions::default().with_range(Some(range));
+                                options.extensions.insert(S3ObjectRead(self.read.clone()));
+                                self.target.get_opts(location, options).await?.bytes().await
+                            },
+                            object_store::OBJECT_STORE_COALESCE_DEFAULT,
+                        )
+                    },
+                    false,
+                )
+                .await;
+        }
         self.read
             .throttled(|| self.target.get_ranges(location, ranges))
             .await

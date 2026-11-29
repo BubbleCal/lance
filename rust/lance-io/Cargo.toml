@@ -78,6 +78,7 @@ name = "scheduler"
 harness = false
 
 [features]
+experimental-s3-read-attempts = ["aws"]
 default = ["aws", "azure", "gcp"]
 metrics = ["dep:metrics"]
 gcs-test = []

@@ -76,6 +76,11 @@ async fn native_read_accounting() {
                 ..Default::default()
             })
             .unwrap();
+            #[cfg(feature = "experimental-s3-read-attempts")]
+            let state = AimdThrottleState {
+                s3_read_attempts: true,
+                ..state
+            };
             let target = AmazonS3Builder::new()
                 .with_bucket_name("fixture")
                 .with_region("us-east-1")
@@ -153,8 +158,10 @@ async fn native_read_accounting() {
             assert_eq!(permits, counts.iter().sum::<usize>());
             let category = usize::from(op == "LIST");
             assert_eq!(counts[category], permits);
-            assert_eq!(permits, if retry_owner == "lance" { 2 } else { 1 });
-            let expected_outcomes = if retry_owner == "lance" {
+            let physical_read = cfg!(feature = "experimental-s3-read-attempts") && op != "LIST";
+            let both = retry_owner == "lance" || (physical_read && first_fails);
+            assert_eq!(permits, if both { 2 } else { 1 });
+            let expected_outcomes = if both {
                 vec![RequestOutcome::Throttled, RequestOutcome::Success]
             } else {
                 vec![RequestOutcome::Success]
@@ -166,6 +173,222 @@ async fn native_read_accounting() {
                     .enumerate()
                     .all(|(i, v)| i == category || v.is_empty())
             );
+        }
+    }
+}
+
+#[cfg(feature = "experimental-s3-read-attempts")]
+mod edges {
+    use super::*;
+    use futures::FutureExt;
+    use std::io::Error;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone, Debug)]
+    struct TransportFixture {
+        scenario: &'static str,
+        dispatched: Arc<AtomicUsize>,
+    }
+
+    impl HttpConnector for TransportFixture {
+        fn connect(&self, _: &ClientOptions) -> OSResult<HttpClient> {
+            Ok(HttpClient::new(self.clone()))
+        }
+    }
+
+    #[async_trait]
+    impl HttpService for TransportFixture {
+        async fn call(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+            assert!(req.extensions().get::<S3ObjectRead>().is_none());
+            let n = self.dispatched.fetch_add(1, Ordering::SeqCst);
+            let mut response = ::http::Response::builder().header("etag", "\"v1\"");
+            if self.scenario == "pending" {
+                return futures::future::pending().await;
+            }
+            if self.scenario == "connect" && n == 0 {
+                return Err(HttpError::new(
+                    HttpErrorKind::Connect,
+                    Error::other("fixture connection"),
+                ));
+            }
+            if self.scenario == "timeout" {
+                return Err(HttpError::new(
+                    HttpErrorKind::Timeout,
+                    Error::other("fixture timeout"),
+                ));
+            }
+            let (status, body) = if self.scenario == "always503" {
+                (503, "<Error><Code>SlowDown</Code></Error>".to_owned())
+            } else if self.scenario == "ranges" {
+                let value = req.headers()[::http::header::RANGE].to_str().unwrap();
+                let (first, last) = value
+                    .strip_prefix("bytes=")
+                    .unwrap()
+                    .split_once('-')
+                    .unwrap();
+                let (first, last): (usize, usize) = (first.parse().unwrap(), last.parse().unwrap());
+                response =
+                    response.header("content-range", format!("bytes {first}-{last}/2097152"));
+                (
+                    206,
+                    (first..=last)
+                        .map(|i| (b'a' + (i % 26) as u8) as char)
+                        .collect(),
+                )
+            } else {
+                (200, "x".to_owned())
+            };
+            Ok(response
+                .status(status)
+                .header("content-length", body.len())
+                .body(HttpResponseBody::from(body))
+                .unwrap())
+        }
+    }
+
+    fn fixture(
+        scenario: &'static str,
+        sdk: usize,
+        burst: u32,
+    ) -> (AimdThrottledStore, AimdThrottleState, TransportFixture) {
+        let mut state = AimdThrottleState::new(AimdThrottleConfig {
+            burst_capacity: burst,
+            max_retries: 1,
+            min_backoff_ms: 1,
+            max_backoff_ms: 1,
+            read: AimdConfig::default()
+                .with_initial_rate(1.0)
+                .with_min_rate(1.0),
+            ..Default::default()
+        })
+        .unwrap();
+        state.s3_read_attempts = true;
+        let transport = TransportFixture {
+            scenario,
+            dispatched: Default::default(),
+        };
+        let target = AmazonS3Builder::new()
+            .with_bucket_name("fixture")
+            .with_region("us-east-1")
+            .with_endpoint("https://accounting.invalid")
+            .with_skip_signature(true)
+            .with_retry(RetryConfig {
+                max_retries: sdk,
+                backoff: BackoffConfig {
+                    init_backoff: Duration::from_millis(1),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .with_http_connector(AimdHttpConnector::new(transport.clone(), Some(&state)))
+            .build()
+            .unwrap();
+        (
+            AimdThrottledStore::new_with_state(Arc::new(target), state.clone(), true),
+            state,
+            transport,
+        )
+    }
+
+    #[tokio::test]
+    async fn native_read_attempt_error_and_retry_boundaries() {
+        for (case, sdk, expected, successes, throttles) in [
+            ("connect", 1, 2, 1, 0),
+            ("timeout", 0, 1, 0, 0),
+            ("always503", 1, 4, 0, 4),
+        ] {
+            let (store, state, transport) = fixture(case, sdk, 100);
+            let r = store.get(&Path::from("file")).await;
+            assert_eq!(r.is_ok(), case == "connect");
+            let calls = transport.dispatched.load(Ordering::SeqCst);
+            let permits = state.read.bucket.lock().await.accounting_reservations;
+            let outcomes = state.read.accounting_outcomes.lock().unwrap();
+            println!("READ_EDGE {case} calls={calls} permits={permits} outcomes={outcomes:?}");
+            assert_eq!((calls, permits), (expected, expected));
+            assert_eq!(
+                outcomes
+                    .iter()
+                    .filter(|&&v| v == RequestOutcome::Success)
+                    .count(),
+                successes
+            );
+            assert_eq!(
+                outcomes
+                    .iter()
+                    .filter(|&&v| v == RequestOutcome::Throttled)
+                    .count(),
+                throttles
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_read_attempt_cancel_before_and_after_dispatch() {
+        for (burst, expected) in [(0, 0), (1, 1)] {
+            let (store, state, transport) = fixture("pending", 0, burst);
+            let path = Path::from("file");
+            let future = Box::pin(store.get(&path));
+            assert!(future.now_or_never().is_none());
+            tokio::time::advance(Duration::from_secs(2)).await;
+            let calls = transport.dispatched.load(Ordering::SeqCst);
+            let reservations = state.read.bucket.lock().await.accounting_reservations;
+            println!(
+                "READ_EDGE cancellation burst={burst} reservations={reservations} calls={calls}"
+            );
+            assert_eq!(calls, expected);
+            assert_eq!(reservations, 1);
+            assert!(state.read.accounting_outcomes.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn native_read_attempt_coalesced_ranges() {
+        let (store, state, transport) = fixture("ranges", 0, 100);
+        let far = object_store::OBJECT_STORE_COALESCE_DEFAULT as u64 + 100;
+        let ranges = [far..far + 3, 0..3, 2..5];
+        let result = store
+            .get_ranges(&Path::from("file"), &ranges)
+            .await
+            .unwrap();
+        for (r, v) in ranges.iter().zip(result) {
+            assert_eq!(
+                v.to_vec(),
+                r.clone().map(|i| b'a' + (i % 26) as u8).collect::<Vec<_>>()
+            );
+        }
+        let calls = transport.dispatched.load(Ordering::SeqCst);
+        let reservations = state.read.bucket.lock().await.accounting_reservations;
+        println!("READ_EDGE three_ranges calls={calls} reservations={reservations}");
+        assert_eq!((calls, reservations), (2, 2));
+        assert_eq!(
+            *state.read.accounting_outcomes.lock().unwrap(),
+            vec![RequestOutcome::Success; 2]
+        );
+        assert!(
+            store
+                .get_ranges(&Path::from("file"), &[])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(state.read.bucket.lock().await.accounting_reservations, 2);
+    }
+
+    #[tokio::test]
+    async fn native_read_attempt_unmarked_control_request() {
+        let (_, state, transport) = fixture("ordinary", 0, 100);
+        let http = AimdHttpConnector::new(transport.clone(), Some(&state))
+            .connect(&ClientOptions::default())
+            .unwrap();
+        let req = ::http::Request::builder()
+            .method("GET")
+            .uri("https://accounting.invalid/metadata")
+            .body(object_store::client::HttpRequestBody::empty())
+            .unwrap();
+        assert!(http.execute(req).await.unwrap().status().is_success());
+        assert_eq!(transport.dispatched.load(Ordering::SeqCst), 1);
+        for cat in [&state.read, &state.list, &state.write, &state.delete] {
+            assert_eq!(cat.bucket.lock().await.accounting_reservations, 0);
         }
     }
 }

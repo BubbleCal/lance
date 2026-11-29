@@ -1,0 +1,27 @@
+name: Native S3 READ attempt experiment
+on:
+  push:
+    branches:
+      - exp/b4-native-read-attempts
+permissions:
+  contents: read
+jobs:
+  contracts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5
+        with:
+          tool: protoc
+      - name: Observe feature-off control
+        run: |
+          cargo test --locked --profile ci -p lance-io --no-default-features --features aws --lib read_accounting:: -- --nocapture --test-threads=1
+      - name: Exercise feature-on native operations and cancellation
+        run: |
+          cargo test --locked --profile ci -p lance-io --no-default-features --features experimental-s3-read-attempts --lib read_accounting:: -- --nocapture --test-threads=1
+      - name: Check eligible endpoints
+        run: |
+          cargo test --locked --profile ci -p lance-io --no-default-features --features experimental-s3-read-attempts --lib test_s3_read_rate_defaults
