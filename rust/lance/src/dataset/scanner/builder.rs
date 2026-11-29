@@ -47,7 +47,7 @@ use crate::dataset::fragment_slice::FragmentSlice;
 use crate::index::vector::utils::{get_vector_dim, get_vector_type, validate_distance_type_for};
 use crate::io::exec::LANCE_RELATIONAL_ALGEBRA_VERSION;
 use crate::io::exec::knn::QUERY_INDEX_COL;
-use crate::io::exec::utils::estimated_bytes_per_row;
+use crate::io::exec::utils::{estimated_bytes_per_row, schema_fixes_width};
 use crate::{Error, Result};
 
 use super::aggregate::AggregateExpr;
@@ -1514,6 +1514,16 @@ impl Scanner {
         }
         let schema = self.projection_plan.physical_projection.to_arrow_schema();
         if schema.fields().is_empty() {
+            return None;
+        }
+        // A filtered scan may gather its projected values after reading the
+        // matching keys. Seeded variable widths cannot size those gathers.
+        if !self.filter.is_none()
+            && schema
+                .fields()
+                .iter()
+                .any(|field| !schema_fixes_width(field.data_type()))
+        {
             return None;
         }
         let row_width =

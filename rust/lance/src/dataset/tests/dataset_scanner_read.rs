@@ -806,6 +806,79 @@ async fn test_batch_size() {
     }
 }
 
+#[rstest]
+#[case::binary(false)]
+#[case::utf8(true)]
+#[tokio::test]
+async fn filtered_variable_projection_preserves_automatic_row_batches(#[case] utf8: bool) {
+    let text = "x".repeat(17 * 1024 * 1024);
+    let values = ["first", text.as_str(), "last", ""];
+    let payload: ArrayRef = if utf8 {
+        Arc::new(StringArray::from_iter_values(values))
+    } else {
+        Arc::new(BinaryArray::from_iter_values(values.map(str::as_bytes)))
+    };
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from(vec![0, 1, 2, 3])) as ArrayRef,
+        ),
+        (
+            "wide",
+            Arc::new(FixedSizeBinaryArray::try_from_iter((0u8..4).map(|i| vec![i; 4096])).unwrap())
+                as ArrayRef,
+        ),
+        ("payload", payload),
+    ])
+    .unwrap();
+    let dir = TempStrDir::default();
+    let schema = batch.schema();
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        &dir,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_1),
+            max_rows_per_file: 2,
+            max_rows_per_group: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    ds.delete("id = 3").await.unwrap();
+    let mut scanner = ds.scan();
+    scanner.filter("id % 2 = 1").unwrap();
+    scanner.materialization_style(
+        MaterializationStyle::all_early_except(&["payload"], ds.schema()).unwrap(),
+    );
+    for limit in [None, Some(1024 * 1024)] {
+        if let Some(limit) = limit {
+            scanner.batch_size_bytes(limit);
+        }
+        let plan = scanner.create_plan().await.unwrap();
+        assert_eq!(
+            find_filtered_read(plan.as_ref())
+                .unwrap()
+                .options()
+                .file_reader_options
+                .as_ref()
+                .and_then(|opts| opts.batch_size_bytes),
+            limit
+        );
+        let result = scanner.try_into_batch().await.unwrap();
+        assert_eq!(result.num_rows(), 1);
+        assert_eq!(result["id"].as_primitive::<Int32Type>().value(0), 1);
+        if utf8 {
+            assert_eq!(result["payload"].as_string::<i32>().value(0), text);
+        } else {
+            assert_eq!(
+                result["payload"].as_binary::<i32>().value(0),
+                text.as_bytes()
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn automatic_byte_batches_follow_the_projected_width() {
     let dataset = gen_batch()
