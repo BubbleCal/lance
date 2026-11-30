@@ -1,0 +1,40 @@
+name: B4 consumer window contracts
+on:
+  push:
+    branches: [experiment/b4-c5-consumer-1130]
+permissions:
+  contents: read
+jobs:
+  contracts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5
+        with:
+          tool: protoc
+      - name: Demand transitions, outstanding work, filters and residuals
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --profile ci -p lance-datafusion --lib consumer_demand_excludes_wait_and_recovers | tee result
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed;' result
+          for test in demand_window_limits_new_admissions_preserving_order_on_shrink_and_close indexed_fragment_window_uses_heaviest_physical_projection test_filter_scalar_index test_empty_index_preserves_uncovered_fragments test_with_deleted_rows_stale_index; do
+            cargo test --locked --profile ci -p lance --lib "$test" | tee result
+            grep -Eq 'test result: ok\. [1-9][0-9]* passed;' result
+          done
+  binding:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5
+        with:
+          tool: protoc
+      - run: cargo check --manifest-path python/Cargo.toml --locked --no-default-features

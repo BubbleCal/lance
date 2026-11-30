@@ -40,6 +40,7 @@ enum ReaderMessage {
 /// queue four batches while the producer holds at most one more pending send.
 pub struct LanceReader {
     schema: SchemaRef,
+    pulls: Option<lance_datafusion::consumer_demand::ConsumerPulls>,
     receiver: std::sync::Arc<Mutex<mpsc::Receiver<ReaderMessage>>>,
     cancel_sender: Option<oneshot::Sender<()>>,
     finished: bool,
@@ -47,6 +48,17 @@ pub struct LanceReader {
 
 impl LanceReader {
     pub async fn try_new(mut scanner: std::sync::Arc<LanceScanner>) -> ::lance::Result<Self> {
+        if std::env::var("B4_FRAGMENT_POLICY").as_deref() == Ok("consumer") {
+            let demand = lance_datafusion::consumer_demand::ConsumerDemand::new();
+            let stream = scanner
+                .try_into_stream_with_consumer(demand.clone())
+                .await?;
+            let mut reader = Self::from_stream(stream);
+            reader.pulls = Some(lance_datafusion::consumer_demand::ConsumerPulls::new(
+                demand,
+            ));
+            return Ok(reader);
+        }
         let stream = std::sync::Arc::make_mut(&mut scanner)
             .try_into_stream()
             .await?;
@@ -86,6 +98,7 @@ impl LanceReader {
             schema,
             receiver: std::sync::Arc::new(Mutex::new(receiver)),
             cancel_sender: Some(cancel_sender),
+            pulls: None,
             finished: false,
         }
     }
@@ -143,6 +156,9 @@ impl Iterator for LanceReader {
         if self.finished {
             return None;
         }
+        if let Some(pulls) = &mut self.pulls {
+            pulls.requested(std::time::Instant::now());
+        }
         let receiver = self.receiver.clone();
         let recv = async move { receiver.lock().await.recv().await };
         let result = match tokio::runtime::Handle::try_current() {
@@ -159,7 +175,14 @@ impl Iterator for LanceReader {
             Ok(_) => rt().spawn(None, recv),
             Err(_) => rt().block_on(None, recv),
         };
-        self.handle_receive_result(result)
+        let result = self.handle_receive_result(result);
+        if let Some(pulls) = &mut self.pulls
+            && let Some(Ok(batch)) = &result
+            && batch.num_rows() > 0
+        {
+            pulls.delivered(std::time::Instant::now());
+        }
+        result
     }
 }
 

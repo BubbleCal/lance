@@ -303,6 +303,21 @@ impl Scanner {
         .boxed()
     }
 
+    #[doc(hidden)]
+    pub async fn try_into_stream_with_consumer(
+        &self,
+        demand: Arc<lance_datafusion::consumer_demand::ConsumerDemand>,
+    ) -> Result<DatasetRecordBatchStream> {
+        let plan = self.create_plan().await?;
+        Ok(DatasetRecordBatchStream::new(
+            lance_datafusion::exec::execute_plan_with_consumer(
+                plan,
+                self.execution_options(),
+                demand,
+            )?,
+        ))
+    }
+
     pub(crate) async fn try_into_dfstream(
         &self,
         mut options: LanceExecutionOptions,

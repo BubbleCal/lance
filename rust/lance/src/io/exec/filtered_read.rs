@@ -50,6 +50,7 @@ use lance_core::{
     ROW_LAST_UPDATED_AT_VERSION_FIELD, Result, datatypes::Projection,
 };
 use lance_datafusion::chunker::StrictBatchSizeStream;
+use lance_datafusion::consumer_demand::ConsumerDemand;
 use lance_datafusion::planner::Planner;
 use lance_datafusion::utils::{
     DECODE_TIME_METRIC, ExecutionPlanMetricsSetExt, FRAGMENTS_SCANNED_METRIC,
@@ -650,6 +651,42 @@ fn indexed_fragment_window<'a>(
     window
 }
 
+/// Only the stream polling this queue admits new fragments. A lower target lets
+/// ordered work already in flight drain. Dropping the stream drops all task handles.
+fn demand_buffered<I, F>(
+    mut fragments: I,
+    demand: Arc<ConsumerDemand>,
+    initial: usize,
+    eager: usize,
+) -> BoxStream<'static, F::Output>
+where
+    I: Iterator<Item = F> + Send + 'static,
+    F: std::future::Future + Send + 'static,
+    F::Output: Send,
+{
+    let mut queue = futures::stream::FuturesOrdered::new();
+    let mut previous = 0;
+    let mut admitted = 0usize;
+    futures::stream::poll_fn(move |cx| {
+        let target = demand.window(initial, eager);
+        let before = queue.len();
+        while queue.len() < target {
+            let Some(task) = fragments.next() else { break };
+            queue.push_back(task);
+            admitted += 1;
+        }
+        if demand.trace && previous != target {
+            eprintln!(
+                "B4_WINDOW id={} initial={} eager={} target={} queued_before={} admitted={}",
+                demand.id, initial, eager, target, before, admitted
+            );
+        }
+        previous = target;
+        queue.poll_next_unpin(cx)
+    })
+    .boxed()
+}
+
 impl FilteredReadStream {
     /// Create a new FilteredReadStream from a pre-computed internal plan.
     /// Fragment handles are constructed I/O-free from the manifest
@@ -668,6 +705,7 @@ impl FilteredReadStream {
         base_schedulers: Option<BaseSchedulers>,
         priority_offset: Option<u32>,
         indexed_scan: bool,
+        demand: Option<Arc<ConsumerDemand>>,
         materialization_context: Arc<BlobMaterializationContext>,
         materialize_blob_v2_binary: bool,
     ) -> Result<Self> {
@@ -708,14 +746,26 @@ impl FilteredReadStream {
         static POLICY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
             std::env::var("B4_FRAGMENT_POLICY").unwrap_or_else(|_| "uniform".to_owned())
         });
-        let fragment_readahead = options
-            .fragment_readahead
-            .or(*DEFAULT_FRAGMENT_READAHEAD)
+        let explicit_fragments = options.fragment_readahead.or(*DEFAULT_FRAGMENT_READAHEAD);
+        let use_demand = indexed_scan && !options.with_deleted_rows && explicit_fragments.is_none();
+        let demand = demand.filter(|demand| {
+            if demand.trace {
+                eprintln!(
+                    "B4_ROUTE id={} indexed={} explicit={:?} enabled={} bytes={}",
+                    demand.id, indexed_scan, explicit_fragments, use_demand, scheduler_bytes
+                );
+            }
+            use_demand
+        });
+        let fragment_readahead = explicit_fragments
             .unwrap_or_else(|| {
                 if POLICY.as_str() == "legacy" {
                     return io_parallelism * 2;
                 }
-                if POLICY.as_str() == "indexed" && indexed_scan && !options.with_deleted_rows {
+                if (POLICY.as_str() == "indexed" || demand.is_some())
+                    && indexed_scan
+                    && !options.with_deleted_rows
+                {
                     // Hold the window factor fixed while changing the scheduler factor.
                     // With the PR scheduler this equals its actual budget.
                     let bytes = options
@@ -758,29 +808,35 @@ impl FilteredReadStream {
 
         let global_metrics_clone = global_metrics.clone();
 
-        let fragment_streams = futures::stream::iter(scoped_fragments)
-            .map({
-                let scan_range_after_filter = scan_range_after_filter.clone();
-                move |scoped_fragment| {
-                    let metrics = global_metrics_clone.clone();
-                    let limit = scan_range_after_filter.as_ref().map(|r| r.end);
-                    let dataset = dataset.clone();
-                    let materialization_context = materialization_context.clone();
-                    SpawnedTask::spawn(
-                        Self::read_fragment(
-                            dataset,
-                            scoped_fragment,
-                            metrics,
-                            limit,
-                            materialization_context,
-                            materialize_blob_v2_binary,
-                        )
-                        .in_current_span(),
+        let fragment_tasks = scoped_fragments.into_iter().map({
+            let scan_range_after_filter = scan_range_after_filter.clone();
+            move |scoped_fragment| {
+                let metrics = global_metrics_clone.clone();
+                let limit = scan_range_after_filter.as_ref().map(|r| r.end);
+                let dataset = dataset.clone();
+                let materialization_context = materialization_context.clone();
+                SpawnedTask::spawn(
+                    Self::read_fragment(
+                        dataset,
+                        scoped_fragment,
+                        metrics,
+                        limit,
+                        materialization_context,
+                        materialize_blob_v2_binary,
                     )
-                    .map(|thread_result| thread_result.unwrap())
-                }
-            })
-            .buffered(fragment_readahead);
+                    .in_current_span(),
+                )
+                .map(|thread_result| thread_result.unwrap())
+            }
+        });
+        let fragment_streams = if let Some(demand) = demand {
+            let initial = fragment_readahead_for_budget(scheduler_bytes).min(fragment_readahead);
+            demand_buffered(fragment_tasks, demand, initial, fragment_readahead)
+        } else {
+            futures::stream::iter(fragment_tasks)
+                .buffered(fragment_readahead)
+                .boxed()
+        };
         let task_stream = fragment_streams.try_flatten().boxed();
 
         // A batch never spans fragments, so a plan touching many fragments
@@ -3157,6 +3213,7 @@ impl FilteredReadExec {
                     None,
                     None,
                     index_input.is_some(),
+                    context.session_config().get_extension::<ConsumerDemand>(),
                     materialization_context,
                     true,
                 )
@@ -3766,6 +3823,7 @@ impl RowStreamRead {
             Some(self.base_schedulers.clone()),
             Some(priority_offset),
             false,
+            None,
             self.materialization_context.clone(),
             false,
         )?;
@@ -4503,6 +4561,58 @@ mod tests {
     };
 
     use super::*;
+
+    #[tokio::test]
+    async fn demand_window_limits_new_admissions_preserving_order_on_shrink_and_close() {
+        use lance_datafusion::consumer_demand::ConsumerPulls;
+        use std::time::{Duration, Instant};
+        let demand = ConsumerDemand::new();
+        let mut monitor = ConsumerPulls::new(demand.clone());
+        let admitted = Arc::new(AtomicUsize::new(0));
+        let freed = Arc::new(AtomicUsize::new(0));
+        struct Outstanding(Arc<AtomicUsize>);
+        impl Drop for Outstanding {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let tasks = (0..64).map({
+            let admitted = admitted.clone();
+            let freed = freed.clone();
+            move |n| {
+                admitted.fetch_add(1, Ordering::SeqCst);
+                let guard = Outstanding(freed.clone());
+                async move {
+                    drop(guard);
+                    n
+                }
+            }
+        });
+        let mut stream = demand_buffered(tasks, demand, 2, 8);
+        assert_eq!(stream.next().await, Some(0));
+        assert_eq!(admitted.load(Ordering::SeqCst), 2);
+        let mut at = Instant::now();
+        for _ in 0..4 {
+            monitor.delivered(at);
+            monitor.requested(at);
+        }
+        assert_eq!(stream.next().await, Some(1));
+        assert_eq!(admitted.load(Ordering::SeqCst), 9);
+        for _ in 0..2 {
+            monitor.delivered(at);
+            at += Duration::from_millis(3);
+            monitor.requested(at);
+        }
+        for id in 2..9 {
+            assert_eq!(stream.next().await, Some(id));
+            assert_eq!(admitted.load(Ordering::SeqCst), 9);
+        }
+        drop(stream);
+        assert_eq!(
+            admitted.load(Ordering::SeqCst),
+            freed.load(Ordering::SeqCst)
+        );
+    }
 
     #[test]
     fn indexed_fragment_window_uses_heaviest_physical_projection() {
