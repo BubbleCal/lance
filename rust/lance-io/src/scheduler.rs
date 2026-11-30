@@ -1116,13 +1116,31 @@ impl SchedulerConfig {
     /// Automatic read-ahead budget for a new scheduler. Calls within one
     /// second reuse the most recent observation of the process's cgroup limit.
     pub fn default_io_buffer_bytes() -> u64 {
+        if Self::factorial_legacy_budget() {
+            return 2 << 30;
+        }
+        Self::factorial_cgroup_budget()
+    }
+
+    /// Benchmark-only independent cgroup reference for the fragment-window factor.
+    pub fn factorial_cgroup_budget() -> u64 {
         static BUDGET: LazyLock<AutomaticIoBudget> = LazyLock::new(AutomaticIoBudget::default);
         BUDGET.get(Instant::now, lance_core::memory::cgroup_memory_limit_bytes)
     }
 
     /// Select the process default read-ahead budget.
-    pub fn max_bandwidth(_store: &ObjectStore) -> Self {
-        Self::new(Self::default_io_buffer_bytes())
+    pub fn max_bandwidth(store: &ObjectStore) -> Self {
+        if Self::factorial_legacy_budget() {
+            Self::new(Self::max_bandwidth_bytes(store.io_parallelism()))
+        } else {
+            Self::new(Self::default_io_buffer_bytes())
+        }
+    }
+
+    fn factorial_legacy_budget() -> bool {
+        static LEGACY: LazyLock<bool> =
+            LazyLock::new(|| std::env::var("B4_SCHEDULER_BUDGET").as_deref() == Ok("legacy"));
+        *LEGACY
     }
 
     /// An explicit per-slot budget allowing a large storage page per request.

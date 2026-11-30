@@ -594,6 +594,62 @@ impl std::fmt::Debug for FilteredReadStream {
     }
 }
 
+/// Estimate the full primitive buffers of each indexed fragment, including columns
+/// needed to recheck a predicate. Physical row counts include deleted and skipped
+/// rows. The scheduler still accounts for actual reads and their encoded sizes.
+fn indexed_fragment_window<'a>(
+    bytes: u64,
+    slots: usize,
+    fragments: impl ExactSizeIterator<Item = (&'a Projection, Option<usize>)>,
+) -> usize {
+    let fallback = fragment_readahead_for_budget(bytes);
+    let ceiling = fragments.len().min(slots).min(128);
+    if bytes == 0 || ceiling <= fallback {
+        return fallback;
+    }
+
+    let mut widths = HashMap::new();
+    let mut window = ceiling;
+    for (projection, rows) in fragments {
+        let Some(rows) = rows.filter(|rows| *rows > 0) else {
+            return fallback;
+        };
+        // plan_to_scoped_fragments shares a projection across all fragments
+        // using the same residual predicate.
+        let row_bits = widths
+            .entry(std::ptr::from_ref(projection))
+            .or_insert_with(|| {
+                if projection.with_row_id
+                    || projection.with_row_addr
+                    || projection.with_row_last_updated_at_version
+                    || projection.with_row_created_at_version
+                {
+                    return None;
+                }
+                projection
+                    .to_bare_schema()
+                    .fields
+                    .iter()
+                    .try_fold(0u64, |bits, f| {
+                        let width = f.data_type().primitive_width()? as u64;
+                        bits.checked_add(width * 8 + u64::from(f.nullable))
+                    })
+            });
+        let Some(bits) = *row_bits else {
+            return fallback;
+        };
+        let fragment_bytes = (rows as u64).saturating_mul(bits).div_ceil(8);
+        let Some(count) = bytes.checked_div(fragment_bytes) else {
+            return fallback;
+        };
+        window = window.min(usize::try_from(count).unwrap_or(usize::MAX));
+        if window <= fallback {
+            return fallback;
+        }
+    }
+    window
+}
+
 impl FilteredReadStream {
     /// Create a new FilteredReadStream from a pre-computed internal plan.
     /// Fragment handles are constructed I/O-free from the manifest
@@ -611,6 +667,7 @@ impl FilteredReadStream {
         scan_scheduler: Option<Arc<ScanScheduler>>,
         base_schedulers: Option<BaseSchedulers>,
         priority_offset: Option<u32>,
+        indexed_scan: bool,
         materialization_context: Arc<BlobMaterializationContext>,
         materialize_blob_v2_binary: bool,
     ) -> Result<Self> {
@@ -622,23 +679,10 @@ impl FilteredReadStream {
 
         let io_parallelism = dataset.table_state.object_store.io_parallelism();
         let object_store = dataset.table_state.object_store.clone();
-        let fragment_readahead = options
-            .fragment_readahead
-            .or(*DEFAULT_FRAGMENT_READAHEAD)
-            .unwrap_or_else(|| fragment_readahead_for_budget(scan_scheduler.io_buffer_size()))
-            .max(1);
-
         let fragment_descriptors = options
             .fragments
             .clone()
             .unwrap_or_else(|| dataset.fragments().clone());
-
-        log::debug!(
-            "Filtered read on {} fragments with frag_readahead={} and io_parallelism={}",
-            fragment_descriptors.len(),
-            fragment_readahead,
-            io_parallelism
-        );
 
         let output_schema = if materialize_blob_v2_binary {
             public_blob_v2_binary_projection_schema(&options.projection)
@@ -660,6 +704,52 @@ impl FilteredReadStream {
             scan_scheduler.clone(),
             base_schedulers,
         )?;
+        let scheduler_bytes = scan_scheduler.io_buffer_size();
+        static POLICY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            std::env::var("B4_FRAGMENT_POLICY").unwrap_or_else(|_| "uniform".to_owned())
+        });
+        let fragment_readahead = options
+            .fragment_readahead
+            .or(*DEFAULT_FRAGMENT_READAHEAD)
+            .unwrap_or_else(|| {
+                if POLICY.as_str() == "legacy" {
+                    return io_parallelism * 2;
+                }
+                if POLICY.as_str() == "indexed" && indexed_scan && !options.with_deleted_rows {
+                    // Hold the window factor fixed while changing the scheduler factor.
+                    // With the PR scheduler this equals its actual budget.
+                    let bytes = options
+                        .io_buffer_size_bytes
+                        .or_else(get_default_io_buffer_size_override)
+                        .unwrap_or_else(SchedulerConfig::factorial_cgroup_budget);
+                    indexed_fragment_window(
+                        bytes,
+                        io_parallelism,
+                        scoped_fragments.iter().map(|scoped| {
+                            let meta = scoped.fragment.metadata();
+                            let rows = if meta.files.len() == 1 && meta.overlays.is_empty() {
+                                meta.physical_rows
+                            } else {
+                                None
+                            };
+                            (scoped.read_projection.as_ref(), rows)
+                        }),
+                    )
+                } else {
+                    fragment_readahead_for_budget(scheduler_bytes)
+                }
+            })
+            .max(1);
+        log::debug!(
+            "Filtered read on {} fragments with frag_readahead={} and io_parallelism={} scheduler_bytes={} scoped={} effective={} indexed={}",
+            fragment_descriptors.len(),
+            fragment_readahead,
+            io_parallelism,
+            scheduler_bytes,
+            scoped_fragments.len(),
+            fragment_readahead.min(scoped_fragments.len()),
+            indexed_scan
+        );
         if let Some(priority_offset) = priority_offset.filter(|offset| *offset != 0) {
             for scoped in &mut scoped_fragments {
                 scoped.priority = scoped.priority.saturating_add(priority_offset);
@@ -3066,6 +3156,7 @@ impl FilteredReadExec {
                     None,
                     None,
                     None,
+                    index_input.is_some(),
                     materialization_context,
                     true,
                 )
@@ -3674,6 +3765,7 @@ impl RowStreamRead {
             Some(self.scan_scheduler.clone()),
             Some(self.base_schedulers.clone()),
             Some(priority_offset),
+            false,
             self.materialization_context.clone(),
             false,
         )?;
@@ -4411,6 +4503,48 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn indexed_fragment_window_uses_heaviest_physical_projection() {
+        let projection = |ty| {
+            let schema = ArrowSchema::new(vec![arrow_schema::Field::new("value", ty, true)]);
+            Projection::full(Arc::new(LanceSchema::try_from(&schema).unwrap()))
+        };
+        let id = projection(DataType::Int64);
+        let text = projection(DataType::Utf8);
+        let wide = projection(DataType::FixedSizeList(
+            Arc::new(arrow_schema::Field::new("item", DataType::Int32, true)),
+            64,
+        ));
+        let bytes = 64 << 20;
+        let fragments = vec![(&id, Some(262144)); 41];
+        // At eight bytes per value plus a validity bit, 31 whole fragments fit.
+        assert_eq!(
+            indexed_fragment_window(bytes, 128, fragments.iter().copied()),
+            31
+        );
+        assert_eq!(
+            indexed_fragment_window(bytes, 7, fragments.iter().copied()),
+            7
+        );
+        assert_eq!(
+            indexed_fragment_window(0, 128, fragments.iter().copied()),
+            fragment_readahead_for_budget(0)
+        );
+        let row_ids = id.clone().with_row_id();
+        for last in [
+            (&text, Some(1)),
+            (&wide, Some(1)),
+            (&row_ids, Some(1)),
+            (&id, None),
+            (&id, Some(0)),
+            (&id, Some(usize::MAX)),
+        ] {
+            let mut mixed = fragments.clone();
+            *mixed.last_mut().unwrap() = last;
+            assert_eq!(indexed_fragment_window(bytes, 128, mixed.into_iter()), 4);
+        }
+    }
 
     #[derive(Clone, Default)]
     struct MaskToOffsetRangesCounter {
